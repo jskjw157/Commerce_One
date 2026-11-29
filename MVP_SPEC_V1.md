@@ -1,7 +1,8 @@
 # Commerce One — MVP 스펙 v1 (Admin-Only AI 운영 매니저)
 
-> 문서 버전: **1.0 (구현 착수용)**  
+> 문서 버전: **1.1 (구현 착수용)**  
 > 작성일: **2026-11-29 (KST)**  
+> 최종 갱신: **2026-11-29 (KST)** — 4장을 확정 아키텍처(Cloudflare Pages + Railway 싱가포르 + pnpm 모노레포 + Node.js/Fastify/TypeScript + PostgreSQL)로 교체  
 > 저장소: https://github.com/jskjw157/Commerce_One  
 > 상위 문서: [PRD.md](PRD.md) 10개 모듈 전체 제품 정의 · [REVIEW_PILOT.md](REVIEW_PILOT.md) 리뷰 파일럿  
 > 상태: **스펙 확정 / 카페24 개발자센터 앱 생성·실연동·심사 미완료**
@@ -10,11 +11,11 @@
 
 | 표기 | 의미 |
 |---|---|
-| **[확인]** | 카페24 공식 문서(개발자센터 FAQ·이용약관·API 문서)에서 직접 확인한 사실 |
+| **[확인]** | 카페24 공식 문서(개발자센터 FAQ·이용약관·API 문서) 또는 인프라 제공사(Railway·Cloudflare) 공식 문서에서 직접 확인한 사실 |
 | **[가설]** | 사업 판단으로 정한 값. 실측 전까지 확정으로 취급하지 않는다 |
 | **[검증]** | 구현 전 또는 심사 제출 전에 실측·문의로 확인해야 하는 항목 |
 
-API 스코프 문자열, 엔드포인트 필드명, 요금·정산 조건 중 공식 문서에서 확인하지 못한 것은 이 문서에 사실로 쓰지 않았다. 3.4의 POI 체크리스트가 그 목록이다.
+API 스코프 문자열, 엔드포인트 필드명, 요금·정산 조건 중 공식 문서에서 확인하지 못한 것은 이 문서에 사실로 쓰지 않았다. 3.4의 POI 체크리스트가 그 목록이다. 인프라 선택(4장)의 호스팅·리전·무료 한도도 각 제공사 공식 문서에서 확인한 값만 **[확인]**으로 표기했다.
 
 ---
 
@@ -299,26 +300,93 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 
 ---
 
-## 4. 권장 기술 스택 (1인 개발 최단 경로)
+## 4. 확정 기술 스택 · 아키텍처
 
-| 계층 | 선택 | 이유 |
-|---|---|---|
-| 앱 | Next.js (App Router, TypeScript) | 관리자 UI + API route + 서버 액션을 한 프로젝트에서 |
-| DB | Supabase PostgreSQL + RLS | 테넌트 격리를 DB 레벨에서 강제, 별도 인증 서버 불필요 |
-| 인증(운영자) | Supabase Auth (이메일 매직링크) | 계정·세션 구현 생략 |
-| 큐 | Postgres `jobs` 테이블 + `FOR UPDATE SKIP LOCKED` | v1 규모에서 Redis·BullMQ 불필요 |
-| 스케줄 | Vercel Cron 또는 컨테이너 cron | 토큰 선제 갱신, 미답변 동기화 |
-| LLM | 프로바이더 어댑터(OpenAI/Anthropic) + JSON 스키마 출력 | 모델 교체·원가 비교 |
-| 배포 | Vercel + Supabase, 또는 단일 컨테이너(Fly.io/Render) | 초기 비용 최소. Vercel Hobby는 비상업 조건이므로 상업 배포는 유료 플랜 필요 **[검증]** |
-| 관측 | 구조화 로그 + `llm_calls`·`publish_log` 대시보드 | 별도 APM 없이 원가·실패 추적 |
+v1은 1인 개발 2주 착수를 전제로 **pnpm 모노레포 + TypeScript 단일 언어**로 구성한다. 관리자 화면(React)과 API(Node.js)가 같은 언어·같은 Zod 스키마를 쓰므로 프론트-백엔드 계약 불일치를 `tsc` 한 번으로 잡을 수 있고, AI 코딩 에이전트도 같은 이유로 원샷 성공률이 높다.
 
-최소 테이블:
+서버는 함수가 아니라 **계속 도는 컨테이너**로 둔다. 상품 50건 일괄 생성과 카페24 초당 2회 큐 처리는 서버리스 함수 실행 시간 상한(수십 초) 안에서 끝나지 않고, 백그라운드 워커가 남아 있는 작업을 이어서 처리해야 한다.
+
+### 4.1 호스팅 · 인프라
+
+| 계층 | 선택 | 플랜 · 리전 | 이유 |
+|---|---|---|---|
+| 프론트엔드 | **Cloudflare Pages** (정적 SPA) | Free | 정적 자산 요청은 무료·무제한이고, 무료 플랜 문서에 상업 이용 제한 조항이 없다 **[확인: Cloudflare Pages 한도·요금 문서]** |
+| 백엔드 API·워커 | **Railway** (Node.js 컨테이너) | **Southeast Asia (Singapore)** | 카페24 API(국내) 왕복 레이턴시 최소화, 컨테이너 실행이라 백그라운드 작업에 함수 타임아웃 없음 |
+| DB | **Railway PostgreSQL** | API와 같은 리전·사설망 | 앱과 같은 프로젝트에서 관리, 별도 DB 벤더 계정·과금 없음 |
+| 오브젝트 스토리지 (v2 대비) | **Cloudflare R2** | Free (10 GB-month, 전송료 0원) **[확인: R2 요금 문서]** | 포토리뷰 이미지 저장. **v1에서는 쓰지 않는다** |
+
+- Railway 리전은 대시보드에서 "Southeast Asia (Singapore)"를 고르고, Config as Code 식별자는 `asia-southeast1-eqsg3a`다 **[확인: Railway Regions 문서]**. v2에서 위젯 응답이 빨라야 하면 같은 리전 유지가 전제다.
+- Railway는 사용량 기반 요금이라 월 원가를 지금 확정하지 않는다. HAAR 테스트몰 1곳을 2주 돌린 실측으로 교체한다 **[검증]**.
+- Vercel Hobby는 개인·비상업 용도로 한정된다는 안내가 있고(유료 전환 없이 받는 돈이 걸린 서비스에 쓰기 어렵다), 서버리스 함수 실행 시간 상한도 워커 설계와 맞지 않는다 **[검증: 배포 전 Vercel 요금 페이지 재확인]**. 그래서 프론트도 Cloudflare Pages, 서버도 Railway로 통일한다.
+- Supabase는 RLS·Auth를 한 번에 주지만 테넌트 격리를 DB 정책에 맡기는 대신 벤더를 하나 더 두게 된다. v1은 **애플리케이션 레벨 테넌트 스코프(4.4)** 를 1차 방어선으로 두고, Postgres RLS는 2차 방어선으로 후속 도입한다(OD-13).
+
+배포 경로:
+
+```
+[운영자 브라우저]
+   │ HTTPS
+   ▼
+Cloudflare Pages  (apps/web · 정적 SPA, VITE_API_BASE_URL만 노출)
+   │ /api/v1/*   (CORS: WEB_ORIGIN 허용, 세션 쿠키)
+   ▼
+Railway  asia-southeast1 (Singapore)
+ ├─ api (Fastify)   ──► 카페24 Admin API   (mall_id별 토큰)
+ ├─ worker 루프      ──► LLM API           (jobs 테이블 폴링)
+ └─ PostgreSQL      ── jobs · 스냅샷 · 사용량 원장 · OAuth 토큰
+        └─(v2) Cloudflare R2 : 포토리뷰 이미지
+```
+
+- `apps/web`과 `apps/api`는 서로 다른 도메인이므로 CORS 허용 목록은 운영 도메인 1개(+로컬 개발 포트)로 고정하고, 세션 쿠키는 `HttpOnly; Secure; SameSite=Lax`로 둔다. 커스텀 도메인을 `admin.<도메인>`·`api.<도메인>`으로 나눠 붙이면 SameSite 예외 없이 쿠키를 쓸 수 있다 **[가설]**.
+- Cloudflare Pages는 SPA 딥링크 폴백을 자동으로 하지 않는다. `_redirects`에 `/* /index.html 200`을 두고, 배포 후 새로고침으로 확인한다 **[검증]**.
+
+### 4.2 모노레포 구조 (pnpm workspace)
+
+```
+commerce-one/
+├─ pnpm-workspace.yaml
+├─ package.json                 # 공통 스크립트: typecheck · lint · test
+├─ tsconfig.base.json
+├─ apps/
+│  ├─ web/     # React + Vite + TypeScript + Tailwind CSS + shadcn/ui
+│  └─ api/     # Node.js + Fastify + TypeScript + Prisma (+ 백그라운드 워커)
+└─ packages/
+   └─ shared/  # Zod 스키마 · 공통 타입 · 카페24 DTO
+```
+
+| 경로 | 스택 | 책임 | 배포 |
+|---|---|---|---|
+| `apps/web` | React + Vite + TypeScript + Tailwind CSS + `shadcn/ui` | 관리자 백오피스: 상품 선택·diff·승인·롤백, 답글 승인, 사용량·원가 화면. 서버 비밀키를 갖지 않고 `apps/api`만 호출한다 | Cloudflare Pages |
+| `apps/api` | Node.js + Fastify + TypeScript + **Prisma** | REST API `/api/v1/...`, 카페24 OAuth 콜백·Webhook 수신, 인앱결제 검증, `jobs`를 소비하는 백그라운드 워커 루프 | Railway |
+| `packages/shared` | Zod + TypeScript | 요청·응답 스키마, 카페24 DTO, 상태·에러 코드 열거형. web은 폼 검증, api는 입력 검증에 같은 스키마를 쓴다 | — (라이브러리) |
+
+- 의존 규칙: `apps/web` → `packages/shared`, `apps/api` → `packages/shared`만 허용한다. `apps/web`이 `apps/api` 코드를 import하지 않는다. 계약은 `packages/shared` 한 곳에서만 바뀐다.
+- 커밋 전 검증: `pnpm -r typecheck`(`tsc --noEmit`), `pnpm -r lint`, `pnpm -r test` 통과를 규칙으로 둔다. 같은 명령을 GitHub Actions에서 한 번 더 돌린다 **[가설]**.
+- ORM은 **Prisma**로 확정한다. 스키마 파일 하나가 마이그레이션·타입의 단일 소스가 되고 `prisma migrate deploy`로 배포 단계가 단순해진다. Drizzle은 대안으로만 남긴다(OD-12).
+
+### 4.3 백엔드 내부 레이어 (모듈러 모놀리스)
+
+v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 모듈 경계만 지킨다.
+
+| 레이어 | 책임 |
+|---|---|
+| **Auth & Tenant** | 카페24 OAuth 콜백, `mall_id` 기반 멀티테넌트 격리, 운영자 세션(4.5), 토큰 AES-256-GCM 암호화 저장, 만료 10분 전 선제 갱신(테넌트 단위 락) |
+| **Cafe24 Gateway** | Admin API 클라이언트(타임아웃·`X-Api-Call-Limit` 기록), 테넌트별 Leaky Bucket 큐(**초당 2회**, 429 지수 백오프 1s→2s→4s, 실패 시 `deferred`), Webhook 수신·`event_no` 멱등 처리 |
+| **AI Agent Core** | 프롬프트 조립, **Zod 구조화 출력** 검증, 금지어·HTML 허용 태그 검사, `llm_calls`에 토큰·원가 기록, 상점별 크레딧 차감 |
+| **도메인 모듈** | `seo`(F1: 스냅샷→draft→승인→publisher→재조회 대조→롤백), `cs-reply`(F2: 미답변 수집→초안→승인 게시→중복 방지). v2 확장 시 `widget` 모듈만 추가 |
+| **Job Queue** | Railway PostgreSQL `jobs` 테이블 + `FOR UPDATE SKIP LOCKED`. 워커 루프가 폴링해 처리하고, Redis·BullMQ는 v1에 도입하지 않는다 |
+
+- 호출 방향: `route`(Zod 검증) → `service`(도메인 로직) → `repo`(테넌트 스코프) → `gateway`(외부 API). AI Core는 카페24 Gateway를 직접 부르지 않는다. 카페24로 나가는 쓰기는 승인된 페이로드만 다루는 `publisher`를 통해서만 큐에 들어간다.
+- 워커는 같은 컨테이너에서 루프로 돌리되 `SIGTERM`에서 현재 작업을 마치고 종료한다(Railway 재배포 시 중복 게시 방지). 대기 작업이 밀리면 워커만 별도 Railway 서비스로 분리한다 **[가설]**.
+- 동시성: 테넌트 단위 락은 `pg_advisory_lock`, 작업 단위 중복은 `jobs`의 유니크 키(`tenant_id`, `kind`, `dedupe_key`)로 막는다.
+
+### 4.4 데이터 계층 (최소 테이블 · 테넌트 격리)
 
 | 테이블 | 핵심 컬럼 | 불변식 |
 |---|---|---|
 | `tenants` | id, mall_id, shop_no, status, plan, trial_ends_at | mall_id 유니크 |
 | `installations` | tenant_id, scopes[], installed_at, revoked_at | 활성 1건만 |
 | `oauth_tokens` | tenant_id, access_enc, refresh_enc, expires_at, refresh_expires_at, version | 암호화 저장, 회전 시 version 증가 |
+| `operators` | id, tenant_id, email, status, last_login_at | 이메일 유니크, 테넌트당 1명으로 시작 |
 | `product_snapshots` | tenant_id, product_no, raw_before(jsonb), hash, taken_at | 반영 전 1건 필수 |
 | `drafts` | tenant_id, target_type, target_id, payload(jsonb), status | status: draft/approved/published/discarded |
 | `publish_log` | tenant_id, draft_id, before_hash, after_hash, result, attempted_at | 재조회 결과 포함 |
@@ -327,10 +395,44 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 | `reply_log` | tenant_id, board_no, article_no, draft_hash, posted_at, verified_at | (draft_hash, article_no) 유니크 |
 | `usage_ledger` | tenant_id, period, metric, units, cost_krw | (tenant, period, metric, source_id) 유니크 |
 | `llm_calls` | tenant_id, feature, model, input_tokens, output_tokens, cost_krw | 요청 ID 유니크 |
+| `jobs` | id, tenant_id, kind, payload(jsonb), status, run_at, attempts, locked_at, last_error, dedupe_key | status: queued/running/done/failed/deferred |
 | `webhook_events` | event_no, mall_id, payload, received_at, processed_at | event_no 유니크 |
 
-- RLS: 모든 테이블에 `tenant_id = auth.tenant_id()` 정책. 워커만 service role 사용.
-- 시크릿: Vercel/Supabase 환경변수 + DB 컬럼 암호화. 저장소에 절대 커밋하지 않는다.
+테넌트 격리 규칙:
+
+1. **1차(필수)**: 모든 쿼리는 `tenant_id` 조건을 자동 주입하는 테넌트 스코프 리포지토리를 통해서만 실행한다. 도메인 코드에서 `prisma`를 직접 호출하지 않는다. 요청 컨텍스트의 테넌트는 세션에서 확정하고, 쿼리 파라미터로 받은 `mall_id`를 신뢰하지 않는다.
+2. **2차(후속)**: Postgres RLS를 켜고 `app.current_tenant` 세션 변수로 정책을 건다(`tenant_id = current_setting('app.current_tenant')::uuid`). 워커는 서비스 롤로 동작한다. v1 착수 시점에는 스키마만 잡아 두고, HAAR 실사용 이후 적용 시점을 정한다 **[가설] / OD-13**.
+3. 마이그레이션은 Prisma `migrate`로만 수행한다. 스냅샷 90일 보존은 파티셔닝 없이 `taken_at` 인덱스 + 정리 배치로 처리하고, DB 자체 백업 정책은 Railway 설정에서 별도로 확인한다 **[검증]**.
+
+### 4.5 운영자 인증 · 세션
+
+- 운영자 계정은 카페24 앱 설치 직후 이메일 1개로 생성한다(테넌트당 운영자 1명, 다계정은 v2). 카페24 계정 비밀번호는 받지 않는다.
+- 로그인은 **이메일 매직링크**(1회용 토큰 15분) + 서버 세션 쿠키(`HttpOnly; Secure; SameSite=Lax`) **[가설]**. 세션은 DB `sessions` 대신 서명된 쿠키 + `operators.last_login_at`으로 시작하고, 필요해지면 서버 세션 테이블을 추가한다.
+- 앱 삭제·만료 Webhook 수신 시 해당 테넌트의 세션·토큰을 폐기하고 예약 작업을 취소한다(3.1의 6번과 같은 동작).
+
+### 4.6 배포 · 환경변수 · 시크릿
+
+| 대상 | 빌드 | 실행·출력 | 환경변수 |
+|---|---|---|---|
+| `apps/web` (Cloudflare Pages) | `pnpm --filter web build` | 출력 디렉터리 `apps/web/dist` | `VITE_API_BASE_URL` (공개 값만) |
+| `apps/api` (Railway) | `pnpm install --frozen-lockfile && pnpm --filter api build` | `node apps/api/dist/server.js` | `DATABASE_URL`, `CAFE24_CLIENT_ID`, `CAFE24_CLIENT_SECRET`, `TOKEN_ENC_KEY`(32바이트), `SESSION_SECRET`, `LLM_API_KEY`, `APP_BASE_URL`, `WEB_ORIGIN`, `WORKER_ENABLED` |
+
+- 배포 순서: `prisma migrate deploy` → `api` → `web`. 마이그레이션이 실패하면 web은 이전 빌드 그대로 둔다.
+- 시크릿은 Railway 변수·Pages 환경변수에만 두고 저장소에 커밋하지 않는다. `apps/web` 번들에는 `VITE_` 접두사 값만 들어가며, 카페24 client_secret·LLM 키는 절대 넣지 않는다.
+- 관측: 구조화 JSON 로그 + 요청 ID 전파, `llm_calls`·`publish_log`·`jobs`를 화면에서 집계. 별도 APM은 v1에 두지 않는다.
+
+### 4.7 왜 이 조합인가 (대안 비교)
+
+| 항목 | 확정안 (Cloudflare Pages + Railway + Node/Fastify) | 대안 (Next.js 단일 앱 + Vercel + Supabase) |
+|---|---|---|
+| 긴 작업 | 컨테이너에서 제한 없이 실행, 워커가 이어받음 | 함수 실행 시간 상한에 걸려 배치를 쪼개야 함 |
+| 상업 이용 | 무료 플랜에 상업 제한 조항 없음 **[확인]** | Hobby는 비상업 한정 **[검증]**, 상업은 유료 전환 |
+| 타입 공유 | `packages/shared` Zod 스키마를 web·api가 공유 | 한 프로젝트라 공유는 쉽지만 서버/클라이언트 경계가 흐려짐 |
+| 테넌트 격리 | 애플리케이션 스코프 + (후속) RLS | RLS 기본 제공, 대신 DB 벤더 종속 |
+| 관리 포인트 | Pages + Railway 2곳 | Vercel + Supabase 2곳 (동일) |
+
+v1에서 **도입하지 않는 것**: Redis·BullMQ, Docker 오케스트레이션(K8s), GraphQL, 마이크로서비스, Cloudflare Workers(프론트는 정적 SPA로 충분), 자동 배포 파이프라인 고도화.
+
 
 ---
 
@@ -344,6 +446,7 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 
 | 일 | 작업 | 완료 기준 |
 |---|---|---|
+| D0 | pnpm 모노레포 초기화(`apps/web`·`apps/api`·`packages/shared`, 4.2), Railway(싱가포르) 프로젝트·PostgreSQL, Cloudflare Pages 프로젝트 생성 | `pnpm -r typecheck` 통과, Railway·Pages에 빈 앱 첫 배포 성공(4.6) |
 | D1 | 개발자센터 앱 생성, redirect_uri·scope 등록, 테스트몰 설치, OAuth 콜백·토큰 저장·선제 갱신 | POI-01~03, 토큰 만료 후 자동 갱신 확인 |
 | D2 | 상품·SEO·태그 조회 동기화, 스냅샷 저장, `publisher` 골격 | POI-04, 상품 3건 스냅샷 일치 |
 | D3 | 필드 매핑 확정(부분 갱신 실험), SEO 쓰기, 상세설명 HTML 반영 | POI-05~07, HAAR 상품 1건 실제 반영 |
@@ -381,6 +484,8 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 | OD-09 | 상세 카피 배포 형식(직접 반영 vs 복사용) | POI-07 결과 | 대표 |
 | OD-10 | 앱 삭제 시 데이터 보존·파기 기간(30일 파기·90일 스냅샷 가설) | 심사 제출 전 | 대표 |
 | OD-11 | 자사몰 전용(5몰 이하) 운영 시 심사 면제 여부 | 개발자센터 문의 | 개발 |
+| OD-12 | ORM 확정(Prisma 기본, Drizzle 대안) | Week 1 D2 스키마 착수 전 | 개발 |
+| OD-13 | Postgres RLS(2차 테넌트 격리) 적용 시점 | HAAR 실사용 2주 후 | 개발 |
 
 ---
 
@@ -398,6 +503,12 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 - 게시글 댓글 추가: https://apidocs.cafe24.com/docs/admin/post-boards-by-board-no-articles-by-article-no-comments
 - 스크립트 등록(ScriptTag): https://apidocs.cafe24.com/docs/admin/post-scripttags
 
+**인프라 제공사 공식 (4장)**
+- Railway 리전 목록·식별자(Southeast Asia Singapore `asia-southeast1-eqsg3a`): https://docs.railway.com/deployments/regions
+- Cloudflare Pages 한도(빌드·파일 수): https://developers.cloudflare.com/pages/platform/limits/
+- Cloudflare Pages 요금(정적 자산 요청 무료·무제한): https://developers.cloudflare.com/pages/functions/pricing/
+- Cloudflare R2 요금(10 GB-month 무료, 전송료 0원): https://developers.cloudflare.com/r2/pricing/
+
 **2차 자료(인용 시 재확인)**
 - 심사 기간 평균 영업일 3~5일, 심사 중 수정 불가, 정산 거래일+40일: https://aiscope.co.kr/blog/cafe24-appstore-fees
 
@@ -406,3 +517,4 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 | 버전 | 날짜 | 변경 |
 |---|---|---|
 | 1.0 | 2026-11-29 | v1 Admin-Only 2기능 스펙, OAuth·POI·과금·원가 가드레일, 2주 마일스톤 최초 작성. PRD·REVIEW_PILOT은 변경하지 않음 |
+| 1.1 | 2026-11-29 | 4장을 권장 스택(Next.js/Vercel/Supabase)에서 확정 아키텍처로 교체: Cloudflare Pages + Railway(싱가포르) + pnpm 모노레포(`apps/web`·`apps/api`·`packages/shared`) + Fastify/TypeScript/Prisma, 모듈러 모놀리스 내부 레이어, `jobs` 테이블 기반 워커, 테넌트 격리 규칙, 운영자 인증·배포·시크릿 절 추가. POI·가격 가설·카페24 제약은 그대로 유지 |
