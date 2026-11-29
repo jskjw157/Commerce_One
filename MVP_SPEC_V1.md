@@ -1,8 +1,9 @@
 # Commerce One — MVP 스펙 v1 (Admin-Only AI 운영 매니저)
 
-> 문서 버전: **1.2 (구현 착수용)**  
+> 문서 버전: **1.3 (구현 착수용)**  
 > 작성일: **2026-11-29 (KST)**  
-> 최종 갱신: **2026-11-29 (KST)** — LLM 공급자를 **OpenCode Go**(`https://opencode.ai/inference/go`)로 명시. 엔드포인트·세션 헤더·모델 목록·사용량 API·구독 한도 가드레일을 3.6 · 4.3 · 4.6 · 4.8에 반영  
+> 최종 갱신: **2026-11-29 (KST)** — 교차 리뷰 결함 2건 수정. ① 답글 중복 방지 유니크 키를 `(tenant_id, board_no, article_no, draft_hash)`로 테넌트·게시판 스코프까지 포함(2.2 · 4.4 · F2 수용 기준) ② 운영자 세션 쿠키를 `admin.<도메인>`(Pages)·`api.<도메인>`(Railway) 커스텀 도메인 + `Domain=.<도메인>; SameSite=Lax; HttpOnly; Secure` **배포 필수 전제**로 확정(4.1 · 4.5 · 4.6 · 배포 통과 기준 DEP-01~05)  
+> 이전 갱신: 2026-11-29 — LLM 공급자를 **OpenCode Go**(`https://opencode.ai/inference/go`)로 명시. 엔드포인트·세션 헤더·모델 목록·사용량 API·구독 한도 가드레일을 3.6 · 4.3 · 4.6 · 4.8에 반영  
 > 이전 갱신: 2026-11-29 — 4장을 확정 아키텍처(Cloudflare Pages + Railway 싱가포르 + pnpm 모노레포 + Node.js/Fastify/TypeScript + PostgreSQL)로 교체  
 > 저장소: https://github.com/jskjw157/Commerce_One  
 > 상위 문서: [PRD.md](PRD.md) 10개 모듈 전체 제품 정의 · [REVIEW_PILOT.md](REVIEW_PILOT.md) 리뷰 파일럿  
@@ -183,13 +184,18 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 | 초안 | 원문과 나란히 표시, 직접 편집 가능 |
 | 버튼 | 게시 / 건너뛰기 / 템플릿 저장 / 재생성 |
 | 게시 후 | 원문 재조회로 답변 존재·상태 확인, 결과를 `reply_log`에 기록 |
-| 중복 방지 | `(tenant_id, board_no, article_no, draft_hash)` 유니크 키. 같은 초안은 두 번 게시하지 않는다 |
+| 중복 방지 | `(tenant_id, board_no, article_no, draft_hash)` 유니크 키. 같은 상점·같은 게시물의 같은 초안은 두 번 게시하지 않는다 |
+
+- 중복 방지 키의 범위는 **`(tenant_id, board_no, article_no, draft_hash)`** — 상점·게시판·게시물·초안 단위다. 게시물 자체가 `(tenant_id, board_no, article_no)`로 구분되므로(4.4) 테넌트와 게시판을 키에서 빼면 서로 다른 상점의 동일 `article_no`·동일 정형 답변이 충돌해 정상 게시가 409/500으로 막힌다.
+- 이 키가 막는 것은 **같은 상점·같은 게시물에 대한 같은 초안의 재시도**(더블클릭, 네트워크 재전송, 워커 재개, 클라이언트 타임아웃 후 재요청)다. 유니크 위반은 오류가 아니라 "이미 처리된 요청"으로 응답하고(멱등 성공, `DUPLICATE_REQUEST`), 기존 행의 `posted_at`·`verified_at`을 다시 조회해 화면에 그대로 돌려준다.
+- 게시물 단위 중복(이미 답변이 달린 글)은 이 키가 아니라 게시 전 `reply_status` 재확인으로 막는다. 운영자가 답변 본문을 고쳐 다시 게시하면 `draft_hash`가 달라져 유니크 키는 통과하므로, 게시물 하나에 답글이 둘 생기지 않게 하는 판정은 `reply_status`(N/P/C) 검사 쪽이다.
 
 #### 수용 기준 (F2)
 
 - [ ] 미답변 문의 5건을 조회해 목록에 표시한다.
 - [ ] 초안 생성 후 운영자가 편집·게시하면 카페24에서 답변이 실제로 보인다(재조회 확인).
-- [ ] 게시 버튼을 두 번 눌러도 답글이 2개 생기지 않는다.
+- [ ] 게시 버튼을 두 번 눌러도 답글이 2개 생기지 않는다(`reply_log`도 1행).
+- [ ] **다른 상점(`tenant_id`)의 동일 `board_no`·`article_no`·동일 답변(`draft_hash`)은 각각 정상 게시를 허용하되, 동일 상점·동일 게시물의 동일 게시 요청 재시도만 한 번으로 처리한다.** 테스트: 두 테넌트에 같은 `board_no`·`article_no`·`draft_hash`로 게시 요청을 보내 둘 다 성공(답글 각 1개, `reply_log` 각 1행)하고, 한 테넌트에서 같은 요청을 3회 재전송해 답글 1개·`reply_log` 1행인지 확인한다.
 - [ ] 게시 실패 시 게시물 원문이 변하지 않고, 실패 사유가 화면에 남는다.
 - [ ] 답글에 전화번호·계좌번호 패턴이 있으면 게시 전 경고한다.
 - [ ] 생성·게시 각각의 호출 수와 토큰이 `usage_ledger`에 남는다.
@@ -337,17 +343,20 @@ v1은 1인 개발 2주 착수를 전제로 **pnpm 모노레포 + TypeScript 단�
 [운영자 브라우저]
    │ HTTPS
    ▼
-Cloudflare Pages  (apps/web · 정적 SPA, VITE_API_BASE_URL만 노출)
-   │ /api/v1/*   (CORS: WEB_ORIGIN 허용, 세션 쿠키)
+Cloudflare Pages  (admin.<도메인> · apps/web 정적 SPA, VITE_API_BASE_URL만 노출)
+   │ /api/v1/*   (CORS: https://admin.<도메인> 정확 허용 + credentials, 세션 쿠키 Domain=.<도메인>)
    ▼
-Railway  asia-southeast1 (Singapore)
+Railway  api.<도메인>  asia-southeast1 (Singapore)
  ├─ api (Fastify)   ──► 카페24 Admin API   (mall_id별 토큰)
  ├─ worker 루프      ──► LLM API (OpenCode Go)  (jobs 폴링 + /v1/usage 감시)
  └─ PostgreSQL      ── jobs · 스냅샷 · 사용량 원장 · OAuth 토큰
         └─(v2) Cloudflare R2 : 포토리뷰 이미지
 ```
 
-- `apps/web`과 `apps/api`는 서로 다른 도메인이므로 CORS 허용 목록은 운영 도메인 1개(+로컬 개발 포트)로 고정하고, 세션 쿠키는 `HttpOnly; Secure; SameSite=Lax`로 둔다. 커스텀 도메인을 `admin.<도메인>`·`api.<도메인>`으로 나눠 붙이면 SameSite 예외 없이 쿠키를 쓸 수 있다 **[가설]**.
+- **`admin.<도메인>` · `api.<도메인>` 커스텀 도메인 구성은 선택지가 아니라 배포 필수 전제다.** 프론트는 Cloudflare Pages 커스텀 도메인 `admin.<도메인>`, API는 Railway 커스텀 도메인 `api.<도메인>`에 붙이고, 세션 쿠키는 API가 `Domain=.<도메인>; Path=/; HttpOnly; Secure; SameSite=Lax`로 발급한다. 두 호스트가 같은 eTLD+1의 서브도메인이고 둘 다 HTTPS이므로 same-site이고, `SameSite=Lax` 쿠키가 `admin.` → `api.` fetch에 그대로 실린다.
+- Cloudflare Pages 기본 도메인(`*.pages.dev`)과 Railway 기본 도메인(`*.up.railway.app`)을 그대로 쓰는 구성은 **배포 구성으로 인정하지 않는다.** 두 기본 도메인은 eTLD+1이 서로 달라(Cross-Site) `SameSite=Lax` 세션 쿠키가 API 요청에 실리지 않고(최상위 탐색 GET 외에는 전송되지 않는다), 매직링크 로그인 직후 모든 API가 401이 된다.
+- 커스텀 도메인을 연결하기 **전에** 기본 주소로 임시 검증해야 할 때는 `*.pages.dev` 앱이 API를 직접 호출하지 않고 **Cloudflare Pages Functions의 `/api/*` Same-Origin 리버스 프록시**(대상: `https://api.<도메인>`, 연결 전이면 임시 Railway 주소)만 통한다. 브라우저 입장에서는 한 오리진이므로 SameSite·CORS 예외를 만들지 않고 host-only 쿠키(`Domain` 생략)로 세션이 유지된다. 이 임시 구성은 검증용이고, 배포 통과 판정(DEP-03·04)은 커스텀 도메인 구성에서 받는다.
+- `admin.`과 `api.`는 오리진이 다르므로 CORS는 그대로 필요하다. `Access-Control-Allow-Origin`은 `https://admin.<도메인>` 정확한 값(`*` 불가)으로 고정하고 `Access-Control-Allow-Credentials: true`를 보내며, 프론트 fetch는 `credentials: 'include'`로 호출한다. 로컬 개발 오리진만 추가 허용한다. SameSite 판정은 쿠키 `Domain` 속성이 아니라 출처와 대상의 eTLD+1로 계산되므로, `Domain=.<도메인>`은 서브도메인 간에 같은 세션 쿠키를 쓰겠다는 선언으로 두고 실제 동작 조건은 same-site + `credentials: 'include'`다. **[확인: SameSite·CORS 요구사항]**
 - Cloudflare Pages는 SPA 딥링크 폴백을 자동으로 하지 않는다. `_redirects`에 `/* /index.html 200`을 두고, 배포 후 새로고침으로 확인한다 **[검증]**.
 
 ### 4.2 모노레포 구조 (pnpm workspace)
@@ -404,7 +413,7 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 | `publish_log` | tenant_id, draft_id, before_hash, after_hash, result, attempted_at | 재조회 결과 포함 |
 | `board_items` | tenant_id, board_no, article_no, product_no, reply_status, fetched_at | (tenant, board_no, article_no) 유니크 |
 | `board_snapshots` | tenant_id, board_no, article_no, raw_before(jsonb), hash, taken_at | 답글 게시 전 1건 필수 |
-| `reply_log` | tenant_id, board_no, article_no, draft_hash, posted_at, verified_at | (draft_hash, article_no) 유니크 |
+| `reply_log` | tenant_id, board_no, article_no, draft_hash, posted_at, verified_at | (tenant_id, board_no, article_no, draft_hash) 유니크 |
 | `usage_ledger` | tenant_id, period, metric, units, cost_krw | (tenant, period, metric, source_id) 유니크 |
 | `llm_calls` | tenant_id, feature, model, input_tokens, output_tokens, allowance_usd, billing_source, cost_krw, session_id | 요청 ID 유니크 |
 | `llm_usage_snapshots` | provider, rolling(jsonb), weekly(jsonb), monthly(jsonb), taken_at | 공급자 단위 스냅샷(테넌트 무관), 10분 1건 |
@@ -420,7 +429,8 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 ### 4.5 운영자 인증 · 세션
 
 - 운영자 계정은 카페24 앱 설치 직후 이메일 1개로 생성한다(테넌트당 운영자 1명, 다계정은 v2). 카페24 계정 비밀번호는 받지 않는다.
-- 로그인은 **이메일 매직링크**(1회용 토큰 15분) + 서버 세션 쿠키(`HttpOnly; Secure; SameSite=Lax`) **[가설]**. 세션은 DB `sessions` 대신 서명된 쿠키 + `operators.last_login_at`으로 시작하고, 필요해지면 서버 세션 테이블을 추가한다.
+- 로그인은 **이메일 매직링크**(1회용 토큰 15분) + 서버 세션 쿠키 **[가설]**. 쿠키 속성은 `Domain=.<도메인>; Path=/; HttpOnly; Secure; SameSite=Lax`로 고정한다(4.1의 커스텀 도메인 전제). 세션 유지의 조건은 `admin.<도메인>`·`api.<도메인>`이 같은 사이트인 것과 `credentials: 'include'`이며, `Domain=.<도메인>`은 서브도메인 간에 같은 세션 쿠키를 쓰겠다는 선언이다. 세션은 DB `sessions` 대신 서명된 쿠키 + `operators.last_login_at`으로 시작하고, 필요해지면 서버 세션 테이블을 추가한다.
+- 로그아웃·재인증·앱 삭제 Webhook 처리 시 세션 쿠키를 같은 속성(`Domain=.<도메인>; Path=/`)으로 만료(`Max-Age=0`)시킨다. 속성이 다르면 브라우저에 이전 쿠키가 남는다.
 - 앱 삭제·만료 Webhook 수신 시 해당 테넌트의 세션·토큰을 폐기하고 예약 작업을 취소한다(3.1의 6번과 같은 동작).
 
 ### 4.6 배포 · 환경변수 · 시크릿
@@ -428,13 +438,28 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 | 대상 | 빌드 | 실행·출력 | 환경변수 |
 |---|---|---|---|
 | `apps/web` (Cloudflare Pages) | `pnpm --filter web build` | 출력 디렉터리 `apps/web/dist` | `VITE_API_BASE_URL` (공개 값만) |
-| `apps/api` (Railway) | `pnpm install --frozen-lockfile && pnpm --filter api build` | `node apps/api/dist/server.js` | `DATABASE_URL`, `CAFE24_CLIENT_ID`, `CAFE24_CLIENT_SECRET`, `TOKEN_ENC_KEY`(32바이트), `SESSION_SECRET`, `LLM_PROVIDER`(기본 `opencode-go`), `OPENCODE_GO_API_KEY`, `LLM_BASE_URL`·`LLM_API_KEY`(선택: 설정 시 우선), `LLM_MODEL_DRAFT`, `LLM_MODEL_REVIEW`, `APP_BASE_URL`, `WEB_ORIGIN`, `WORKER_ENABLED` |
+| `apps/api` (Railway) | `pnpm install --frozen-lockfile && pnpm --filter api build` | `node apps/api/dist/server.js` | `DATABASE_URL`, `CAFE24_CLIENT_ID`, `CAFE24_CLIENT_SECRET`, `TOKEN_ENC_KEY`(32바이트), `SESSION_SECRET`, `LLM_PROVIDER`(기본 `opencode-go`), `OPENCODE_GO_API_KEY`, `LLM_BASE_URL`·`LLM_API_KEY`(선택: 설정 시 우선), `LLM_MODEL_DRAFT`, `LLM_MODEL_REVIEW`, `APP_BASE_URL`, `WEB_ORIGIN`, `COOKIE_DOMAIN`(예: `.commerceone.kr`), `WORKER_ENABLED` |
 
+- **도메인 연결은 배포 전 단계다(필수).** Cloudflare Pages 커스텀 도메인 `admin.<도메인>`, Railway 커스텀 도메인 `api.<도메인>`을 붙이고 `WEB_ORIGIN=https://admin.<도메인>`, `APP_BASE_URL=https://api.<도메인>`, `COOKIE_DOMAIN=.<도메인>` 세 값을 함께 설정한다. 같은 eTLD+1의 서브도메인이 아니면 `SameSite=Lax` 세션 쿠키가 API 요청에 실리지 않아 로그인이 유지되지 않는다(4.1).
+- 기동 시 `WEB_ORIGIN`과 `COOKIE_DOMAIN`의 eTLD+1이 일치하는지 검증하고, 불일치면 기동을 실패시킨다 **[가설: 구현 방식]**(모델 ID 검증과 같은 fail-fast). 조용한 폴백을 두지 않는다.
+- 커스텀 도메인 연결 전 임시 검증은 4.1의 Pages Functions `/api/*` Same-Origin 프록시로만 한다. 이때는 `WEB_ORIGIN`이 `https://<pages-project>.pages.dev`이고 세션 쿠키는 host-only(`Domain` 생략)로 발급하며, `COOKIE_DOMAIN`을 비워 둔다.
 - 배포 순서: `prisma migrate deploy` → `api` → `web`. 마이그레이션이 실패하면 web은 이전 빌드 그대로 둔다.
 - LLM 기본값은 `LLM_PROVIDER=opencode-go` + `OPENCODE_GO_API_KEY`다. `LLM_BASE_URL`과 `LLM_API_KEY`를 **둘 다** 설정하면 그 값이 우선하고, 공식 종량제(`https://opencode.ai/inference`)로 전환할 때는 이 두 값과 모델 변수만 교체한다(4.8.4).
 - 모델 ID(`LLM_MODEL_DRAFT`·`LLM_MODEL_REVIEW`)는 배포 시 고정하되, 기동할 때 `GET /v1/models`로 존재 여부를 검증하고 없으면 기동을 실패시킨다. 조용한 폴백을 두지 않는다(문안 품질이 모델별로 흔들리는 것을 막는다).
 - 시크릿은 Railway 변수·Pages 환경변수에만 두고 저장소에 커밋하지 않는다. `apps/web` 번들에는 `VITE_` 접두사 값만 들어가며, 카페24 client_secret·LLM 키는 절대 넣지 않는다.
 - 관측: 구조화 JSON 로그 + 요청 ID 전파, `llm_calls`·`publish_log`·`jobs`를 화면에서 집계. 별도 APM은 v1에 두지 않는다.
+
+배포 통과 기준 (D0~D1 완료 판정):
+
+| ID | 확인 | 방법 | 합격 기준 |
+|---|---|---|---|
+| DEP-01 | 커스텀 도메인 연결 | `https://admin.<도메인>`, `https://api.<도메인>` 접속 | 두 주소 모두 인증서 오류 없이 응답 |
+| DEP-02 | 세션 쿠키 속성 | 매직링크 로그인 응답의 `Set-Cookie` 확인 | `Domain=.<도메인>`·`Path=/`·`HttpOnly`·`Secure`·`SameSite=Lax` |
+| DEP-03 | **로그인 후 새로고침** | **실제 배포 주소에서 매직링크 로그인 직후 새로고침(F5)·새 탭 열기** | **인증된 상품 목록(동기화한 테스트몰)이 정상 조회된다 — 401·재로그인 없음** |
+| DEP-04 | 교차 오리진 자격 증명 | 브라우저 개발자도구 Network | `/api/v1/*` 요청에 `Cookie` 헤더 존재, 응답 `Access-Control-Allow-Origin: https://admin.<도메인>` + `Access-Control-Allow-Credentials: true` |
+| DEP-05 | SPA 딥링크 | `/seo/history` 직접 열기·새로고침 | 200(404 아님), `_redirects` `/* /index.html 200` 동작 |
+
+- DEP-01·02는 D0에서, DEP-03·04는 세션 발급(매직링크 로그인)이 붙는 D1에서 확인한다. DEP-03이 실패하면 기본 주소(`*.pages.dev`·`*.up.railway.app`)로 돌아가지 않고 도메인 구성을 고친다.
 
 ### 4.7 왜 이 조합인가 (대안 비교)
 
@@ -559,8 +584,8 @@ interface LlmProvider {
 
 | 일 | 작업 | 완료 기준 |
 |---|---|---|
-| D0 | pnpm 모노레포 초기화(`apps/web`·`apps/api`·`packages/shared`, 4.2), Railway(싱가포르) 프로젝트·PostgreSQL, Cloudflare Pages 프로젝트 생성 | `pnpm -r typecheck` 통과, Railway·Pages에 빈 앱 첫 배포 성공(4.6) |
-| D1 | 개발자센터 앱 생성, redirect_uri·scope 등록, 테스트몰 설치, OAuth 콜백·토큰 저장·선제 갱신 | POI-01~03, 토큰 만료 후 자동 갱신 확인 |
+| D0 | pnpm 모노레포 초기화(`apps/web`·`apps/api`·`packages/shared`, 4.2), Railway(싱가포르) 프로젝트·PostgreSQL, Cloudflare Pages 프로젝트 생성, **커스텀 도메인 `admin.<도메인>`·`api.<도메인>` 연결·`COOKIE_DOMAIN` 설정** | `pnpm -r typecheck` 통과, Railway·Pages에 빈 앱 첫 배포 성공(4.6), DEP-01·02 통과 |
+| D1 | 개발자센터 앱 생성, redirect_uri·scope 등록, 테스트몰 설치, OAuth 콜백·토큰 저장·선제 갱신, 매직링크 세션 쿠키 | POI-01~03, **DEP-03·04 통과**, 토큰 만료 후 자동 갱신 확인 |
 | D2 | 상품·SEO·태그 조회 동기화, 스냅샷 저장, `publisher` 골격 | POI-04, 상품 3건 스냅샷 일치 |
 | D3 | 필드 매핑 확정(부분 갱신 실험), SEO 쓰기, 상세설명 HTML 반영 | POI-05~07, HAAR 상품 1건 실제 반영 |
 | D4 | OpenCode Go 연동(4.8: 엔드포인트·세션 헤더·모델 목록·`/v1/usage` 감시), LLM 초안 생성·자동 검증·diff 화면 | 상품 3건 초안 생성, 금지어·길이 검증 동작, 사용률이 화면에 표시 |
@@ -640,3 +665,4 @@ interface LlmProvider {
 | 1.0 | 2026-11-29 | v1 Admin-Only 2기능 스펙, OAuth·POI·과금·원가 가드레일, 2주 마일스톤 최초 작성. PRD·REVIEW_PILOT은 변경하지 않음 |
 | 1.1 | 2026-11-29 | 4장을 권장 스택(Next.js/Vercel/Supabase)에서 확정 아키텍처로 교체: Cloudflare Pages + Railway(싱가포르) + pnpm 모노레포(`apps/web`·`apps/api`·`packages/shared`) + Fastify/TypeScript/Prisma, 모듈러 모놀리스 내부 레이어, `jobs` 테이블 기반 워커, 테넌트 격리 규칙, 운영자 인증·배포·시크릿 절 추가. POI·가격 가설·카페24 제약은 그대로 유지 |
 | 1.2 | 2026-11-29 | LLM 공급자를 OpenCode Go로 명시. 4.8 신설(`https://opencode.ai/inference/go` Base URL, `OPENCODE_GO_API_KEY`, Chat Completions 경로, `x-opencode-session` 필수, `/v1/models`·`/v1/usage`, 5시간 20%·주간 50%·월 한도와 `rate-limited` 처리, `opencode.allowance`·`billing_source` 기록, `LlmProvider` 어댑터와 종량제 전환 경로, 약관 문구 사실 기록). 3.6을 Go 정액 구독 기준 원가 배분식으로 개정, 4.3·4.4·4.6·5장 D4·6장 OD-14·7장 근거 갱신 |
+| 1.3 | 2026-11-29 | 교차 리뷰 결함 2건 수정. ① `reply_log` 유니크 키에서 누락된 테넌트·게시판 스코프를 보완해 `(tenant_id, board_no, article_no, draft_hash)`로 정정(2.2·4.4), 테넌트 교차 충돌 금지와 재시도 멱등 처리를 F2에 명시하고 수용 기준에 교차 테넌트 테스트 추가. ② 4.1의 세션 쿠키 문장을 `admin.<도메인>`·`api.<도메인>` 커스텀 도메인 + `Domain=.<도메인>; SameSite=Lax; HttpOnly; Secure` 배포 필수 전제로 확정(기본 `*.pages.dev`·`*.up.railway.app` 조합은 불인정, 임시 검증은 Pages Functions `/api/*` Same-Origin 프록시), 4.5 쿠키 속성·만료, 4.6 `COOKIE_DOMAIN`·기동 검증·배포 통과 기준 DEP-01~05, 5장 D0·D1 완료 기준 반영 |
