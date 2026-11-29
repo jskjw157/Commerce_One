@@ -449,7 +449,7 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 - 시크릿은 Railway 변수·Pages 환경변수에만 두고 저장소에 커밋하지 않는다. `apps/web` 번들에는 `VITE_` 접두사 값만 들어가며, 카페24 client_secret·LLM 키는 절대 넣지 않는다.
 - 관측: 구조화 JSON 로그 + 요청 ID 전파, `llm_calls`·`publish_log`·`jobs`를 화면에서 집계. 별도 APM은 v1에 두지 않는다.
 
-배포 통과 기준 (D0~D1 완료 판정):
+배포 통과 기준 (D0~D2 완료 판정):
 
 | ID | 확인 | 방법 | 합격 기준 |
 |---|---|---|---|
@@ -459,7 +459,7 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 | DEP-04 | 교차 오리진 자격 증명 | 브라우저 개발자도구 Network | `/api/v1/*` 요청에 `Cookie` 헤더 존재, 응답 `Access-Control-Allow-Origin: https://admin.<도메인>` + `Access-Control-Allow-Credentials: true` |
 | DEP-05 | SPA 딥링크 | `/seo/history` 직접 열기·새로고침 | 200(404 아님), `_redirects` `/* /index.html 200` 동작 |
 
-- DEP-01·02는 D0에서, DEP-03·04는 세션 발급(매직링크 로그인)이 붙는 D1에서 확인한다. DEP-03이 실패하면 기본 주소(`*.pages.dev`·`*.up.railway.app`)로 돌아가지 않고 도메인 구성을 고친다.
+- DEP-01·02는 D0에서 확인한다. DEP-03은 세션 발급(매직링크 로그인)과 상품 동기화가 둘 다 끝나야 성립하므로, D1에서는 새로고침 후 `GET /api/v1/me`가 200인지로 세션 유지만 확인하고 **상품 목록까지 포함한 최종 판정은 동기화가 끝난 D2에 받는다**(이후 배포마다 재확인). DEP-04도 D1. DEP-03이 실패하면 기본 주소(`*.pages.dev`·`*.up.railway.app`)로 돌아가지 않고 도메인 구성을 고친다.
 
 ### 4.7 왜 이 조합인가 (대안 비교)
 
@@ -585,8 +585,8 @@ interface LlmProvider {
 | 일 | 작업 | 완료 기준 |
 |---|---|---|
 | D0 | pnpm 모노레포 초기화(`apps/web`·`apps/api`·`packages/shared`, 4.2), Railway(싱가포르) 프로젝트·PostgreSQL, Cloudflare Pages 프로젝트 생성, **커스텀 도메인 `admin.<도메인>`·`api.<도메인>` 연결·`COOKIE_DOMAIN` 설정** | `pnpm -r typecheck` 통과, Railway·Pages에 빈 앱 첫 배포 성공(4.6), DEP-01·02 통과 |
-| D1 | 개발자센터 앱 생성, redirect_uri·scope 등록, 테스트몰 설치, OAuth 콜백·토큰 저장·선제 갱신, 매직링크 세션 쿠키 | POI-01~03, **DEP-03·04 통과**, 토큰 만료 후 자동 갱신 확인 |
-| D2 | 상품·SEO·태그 조회 동기화, 스냅샷 저장, `publisher` 골격 | POI-04, 상품 3건 스냅샷 일치 |
+| D1 | 개발자센터 앱 생성, redirect_uri·scope 등록, 테스트몰 설치, OAuth 콜백·토큰 저장·선제 갱신, 매직링크 세션 쿠키 | POI-01~03, **DEP-04 통과·새로고침 후 `/me` 200**, 토큰 만료 후 자동 갱신 확인 |
+| D2 | 상품·SEO·태그 조회 동기화, 스냅샷 저장, `publisher` 골격 | POI-04, **DEP-03 통과**(로그인 후 새로고침해도 상품 목록 조회), 상품 3건 스냅샷 일치 |
 | D3 | 필드 매핑 확정(부분 갱신 실험), SEO 쓰기, 상세설명 HTML 반영 | POI-05~07, HAAR 상품 1건 실제 반영 |
 | D4 | OpenCode Go 연동(4.8: 엔드포인트·세션 헤더·모델 목록·`/v1/usage` 감시), LLM 초안 생성·자동 검증·diff 화면 | 상품 3건 초안 생성, 금지어·길이 검증 동작, 사용률이 화면에 표시 |
 | D5 | 승인·배치 반영·재조회 대조·롤백, 감사 로그 | F1 수용 기준 6개 통과, HAAR에서 실사용 시작 |
@@ -665,4 +665,4 @@ interface LlmProvider {
 | 1.0 | 2026-11-29 | v1 Admin-Only 2기능 스펙, OAuth·POI·과금·원가 가드레일, 2주 마일스톤 최초 작성. PRD·REVIEW_PILOT은 변경하지 않음 |
 | 1.1 | 2026-11-29 | 4장을 권장 스택(Next.js/Vercel/Supabase)에서 확정 아키텍처로 교체: Cloudflare Pages + Railway(싱가포르) + pnpm 모노레포(`apps/web`·`apps/api`·`packages/shared`) + Fastify/TypeScript/Prisma, 모듈러 모놀리스 내부 레이어, `jobs` 테이블 기반 워커, 테넌트 격리 규칙, 운영자 인증·배포·시크릿 절 추가. POI·가격 가설·카페24 제약은 그대로 유지 |
 | 1.2 | 2026-11-29 | LLM 공급자를 OpenCode Go로 명시. 4.8 신설(`https://opencode.ai/inference/go` Base URL, `OPENCODE_GO_API_KEY`, Chat Completions 경로, `x-opencode-session` 필수, `/v1/models`·`/v1/usage`, 5시간 20%·주간 50%·월 한도와 `rate-limited` 처리, `opencode.allowance`·`billing_source` 기록, `LlmProvider` 어댑터와 종량제 전환 경로, 약관 문구 사실 기록). 3.6을 Go 정액 구독 기준 원가 배분식으로 개정, 4.3·4.4·4.6·5장 D4·6장 OD-14·7장 근거 갱신 |
-| 1.3 | 2026-11-29 | 교차 리뷰 결함 2건 수정. ① `reply_log` 유니크 키에서 누락된 테넌트·게시판 스코프를 보완해 `(tenant_id, board_no, article_no, draft_hash)`로 정정(2.2·4.4), 테넌트 교차 충돌 금지와 재시도 멱등 처리를 F2에 명시하고 수용 기준에 교차 테넌트 테스트 추가. ② 4.1의 세션 쿠키 문장을 `admin.<도메인>`·`api.<도메인>` 커스텀 도메인 + `Domain=.<도메인>; SameSite=Lax; HttpOnly; Secure` 배포 필수 전제로 확정(기본 `*.pages.dev`·`*.up.railway.app` 조합은 불인정, 임시 검증은 Pages Functions `/api/*` Same-Origin 프록시), 4.5 쿠키 속성·만료, 4.6 `COOKIE_DOMAIN`·기동 검증·배포 통과 기준 DEP-01~05, 5장 D0·D1 완료 기준 반영 |
+| 1.3 | 2026-11-29 | 교차 리뷰 결함 2건 수정. ① `reply_log` 유니크 키에서 누락된 테넌트·게시판 스코프를 보완해 `(tenant_id, board_no, article_no, draft_hash)`로 정정(2.2·4.4), 테넌트 교차 충돌 금지와 재시도 멱등 처리를 F2에 명시하고 수용 기준에 교차 테넌트 테스트 추가. ② 4.1의 세션 쿠키 문장을 `admin.<도메인>`·`api.<도메인>` 커스텀 도메인 + `Domain=.<도메인>; SameSite=Lax; HttpOnly; Secure` 배포 필수 전제로 확정(기본 `*.pages.dev`·`*.up.railway.app` 조합은 불인정, 임시 검증은 Pages Functions `/api/*` Same-Origin 프록시), 4.5 쿠키 속성·만료, 4.6 `COOKIE_DOMAIN`·기동 검증·배포 통과 기준 DEP-01~05, 5장 D0·D1·D2 완료 기준 반영 |
