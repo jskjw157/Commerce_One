@@ -1,8 +1,9 @@
 # Commerce One — MVP 스펙 v1 (Admin-Only AI 운영 매니저)
 
-> 문서 버전: **1.3 (구현 착수용)**  
+> 문서 버전: **1.4 (구현 착수용)**  
 > 작성일: **2026-11-29 (KST)**  
-> 최종 갱신: **2026-11-29 (KST)** — 교차 리뷰 결함 2건 수정. ① 답글 중복 방지 유니크 키를 `(tenant_id, board_no, article_no, draft_hash)`로 테넌트·게시판 스코프까지 포함(2.2 · 4.4 · F2 수용 기준) ② 운영자 세션 쿠키를 `admin.<도메인>`(Pages)·`api.<도메인>`(Railway) 커스텀 도메인 + `Domain=.<도메인>; SameSite=Lax; HttpOnly; Secure` **배포 필수 전제**로 확정(4.1 · 4.5 · 4.6 · 배포 통과 기준 DEP-01~05)  
+> 최종 갱신: **2026-11-29 (KST)** — 독립 리뷰 9건 반영. ① 비로그인 허용 경로 명시 ② 승인 시 `expectedVersion` 고정(409 `VERSION_CONFLICT`) ③ 롤백을 운영자 선택으로 통일하고 `after_value` 기반 복원·필드 단위 재시도 ④ 구독 만료와 앱 삭제의 권한 분리 ⑤ AI 장애를 기능 단위로 격리(기동 fail-fast 완화) ⑥ 크레딧 3단계 원장과 `maxRetries: 0` ⑦ 작업 취소·고아 회수·항목별 진행 ⑧ 수동 답글 경로 ⑨ 종량제 어댑터 호환·Cloudflare Pages SPA 폴백 정정 — 항목별 반영 위치는 5장 D9·7장·변경이력 참조  
+> 이전 갱신: **2026-11-29 (KST)** — 교차 리뷰 결함 2건 수정. ① 답글 중복 방지 유니크 키를 `(tenant_id, board_no, article_no, draft_hash)`로 테넌트·게시판 스코프까지 포함(2.2 · 4.4 · F2 수용 기준) ② 운영자 세션 쿠키를 `admin.<도메인>`(Pages)·`api.<도메인>`(Railway) 커스텀 도메인 + `Domain=.<도메인>; SameSite=Lax; HttpOnly; Secure` **배포 필수 전제**로 확정(4.1 · 4.5 · 4.6 · 배포 통과 기준 DEP-01~05)  
 > 이전 갱신: 2026-11-29 — LLM 공급자를 **OpenCode Go**(`https://opencode.ai/inference/go`)로 명시. 엔드포인트·세션 헤더·모델 목록·사용량 API·구독 한도 가드레일을 3.6 · 4.3 · 4.6 · 4.8에 반영  
 > 이전 갱신: 2026-11-29 — 4장을 확정 아키텍처(Cloudflare Pages + Railway 싱가포르 + pnpm 모노레포 + Node.js/Fastify/TypeScript + PostgreSQL)로 교체  
 > 저장소: https://github.com/jskjw157/Commerce_One  
@@ -82,6 +83,8 @@ v1은 쇼핑몰 앞단 스킨(HTML/CSS)을 한 줄도 수정하지 않고 카페
 3. 모든 쓰기 전 원본을 `product_snapshots` / `board_snapshots`에 저장한다. 롤백은 스냅샷 역적용이다.
 4. 쓰기 실패·부분 성공은 재조회로 실제 상태를 확인한 뒤 기록한다. 응답 코드만으로 성공 처리하지 않는다.
 5. 자동 발송·자동 반영 스위치는 만들지 않는다 (v1 범위 외).
+6. 승인은 **운영자가 화면에서 본 초안 버전에 고정**한다. 승인·게시 요청은 `expectedVersion`(해당 초안의 마지막 저장 버전)을 함께 보내고, 서버는 저장된 버전과 다르면 `409 VERSION_CONFLICT`로 거부하며 아무 쓰기도 하지 않는다(2.1·2.2).
+7. 실패·불일치를 이유로 **자동으로 되돌리지 않는다**. 복원은 운영자가 누를 때만하고, 그 사이 카페24에서 바뀐 값은 덮지 않는다(2.1 롤백).
 
 ### 2.1 F1. 상품 SEO·메타태그·상세 카피 일괄 최적화
 
@@ -116,13 +119,16 @@ SEO 엔드포인트의 정확한 필드명과 길이 제한은 `GET .../seo` 응
 3. LLM 초안 생성: 상품당 1회 호출, 입력은 상품 필드만(상세설명은 텍스트 추출 후 8,000자 상한), 출력은 JSON.
 4. 자동 검증: 길이 제한, 금지어, 중복 태그, HTML 허용 태그만 통과(`<script>`, `on*` 속성, `<iframe>` 제거), 상품에 없는 소재 언급 금지.
 5. diff 화면: 필드별로 원본 / 초안 좌우 비교, 필드 단위 채택 체크.
-6. 승인 → 큐에 적재 → `publisher`가 순차 반영(초당 2회 이하). 상품 1건당 최대 2회 호출(상품 수정 + SEO 수정).
-7. 반영 후 재조회로 값 대조, `publish_log`에 before/after 해시 기록.
-8. 실패 건은 상품 단위로 롤백(스냅샷 역적용) 또는 재시도 선택.
+6. 승인(필드 채택 확정) → 큐에 적재 → `publisher`가 순차 반영(초당 2회 이하). 상품 1건당 최대 2회 호출(상품 수정 + SEO 수정). 승인 요청은 상품별 `expectedVersion`을 싣고, 마지막 필드 저장이 끝나기 전에는 승인 버튼이 비활성이다(보류 중인 저장을 먼저 flush한 뒤 최신 버전으로 요청). 서버는 `drafts.version`과 다르면 `409 VERSION_CONFLICT`를 반환하고 쓰기를 시작하지 않는다 — 300ms 자동 저장과 승인 사이, 또는 두 탭 편집 사이에 운영자가 보지 않은 값이 게시되는 것을 막는다.
+7. 반영 후 재조회로 값 대조. `publish_log`에 배치·상품·필드 단위 결과(`pending`/`success`/`failed`/`unknown`)와 `before_value`·`after_value`·해시를 남긴다. 상품 수정은 성공하고 SEO 수정만 실패한 경우 필드별로 기록해 **실패한 필드만 재시도**할 수 있게 한다. 즉시 재조회에서 이전 값이 보이면 실패로 단정하지 않고 `확인 중`으로 두고 잠시 뒤 다시 대조한다(카페24가 변경 직후 조회에 캐시를 적용할 수 있음 **[검증]**).
+8. 실패한 필드는 그 필드만 재시도하거나, 운영자가 선택해 되돌린다(스냅샷 역적용). 실패를 이유로 자동 복원하지 않는다.
 
 #### 롤백
 
-- `publish_log` 단위 원클릭 롤백. 배치 전체 롤백과 상품 단위 롤백을 모두 지원한다.
+- `publish_log` 단위 원클릭 롤백. 배치 전체·상품 단위·필드 단위 롤백을 모두 지원하며, **모두 운영자가 누를 때만 실행한다**(자동 복원 없음).
+- 복원 조건은 **현재 카페24 값 = 그 배치의 `after_value`**다. 값이 다르면 그 필드는 건드리지 않고 `보존`으로 표시한다 — 롤백 이후 운영자나 다른 앱이 고친 필드를 과거 값으로 덮지 않기 위해서다. 보존된 필드는 "그 사이 변경되어 남겨 두었습니다"로 적고, 운영자가 개별로 [그래도 되돌리기]를 고를 수 있다.
+- 부분 실패 배치는 **실패한 필드만 다시 반영**할 수 있고, 롤백은 성공한 필드만 대상으로 한다. 상품·필드별 성공 상태는 `publish_log`의 필드 행으로 판정한다.
+- 카페24가 조건부 쓰기를 보장하지 않는 구간은 "동시 변경 무손실"로 표시하지 않는다. 값이 같은지 확인한 뒤 쓰는 사이에 바뀌면 재조회에서 다시 `보존`으로 판정한다.
 - 스냅샷 보존 90일 **[가설]**. 보존 기간이 지난 로그는 "롤백 불가"로 표시한다.
 
 #### 수용 기준 (F1)
@@ -132,6 +138,9 @@ SEO 엔드포인트의 정확한 필드명과 길이 제한은 `GET .../seo` 응
 - [ ] 반영 후 원클릭 롤백으로 원본 값이 필드 단위로 복원된다.
 - [ ] 상세설명의 기존 이미지 태그가 승인 없이 삭제되지 않는다.
 - [ ] 429 발생 시 재시도 후 최종 상태가 스냅샷과 대조되어 기록된다.
+- [ ] 마지막 필드 저장이 끝나기 전에는 승인이 비활성이고, 다른 탭에서 먼저 저장해 버전이 바뀌면 승인이 `409 VERSION_CONFLICT`로 거부되어 운영자가 보지 않은 값이 게시되지 않는다.
+- [ ] 상품 수정은 성공하고 SEO 수정만 실패한 경우 실패한 필드만 다시 시도할 수 있고, `publish_log`에 필드별 `after_value`가 남는다.
+- [ ] 그 사이 카페24에서 값이 바뀐 필드는 배치 롤백에서 덮어쓰지 않고 `보존`으로 표시된다.
 - [ ] 상품 1건 반영에 걸린 카페24 호출 수와 LLM 토큰이 `usage_ledger`에 남는다.
 
 #### 위험과 대응
@@ -189,12 +198,22 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 - 중복 방지 키의 범위는 **`(tenant_id, board_no, article_no, draft_hash)`** — 상점·게시판·게시물·초안 단위다. 게시물 자체가 `(tenant_id, board_no, article_no)`로 구분되므로(4.4) 테넌트와 게시판을 키에서 빼면 서로 다른 상점의 동일 `article_no`·동일 정형 답변이 충돌해 정상 게시가 409/500으로 막힌다.
 - 이 키가 막는 것은 **같은 상점·같은 게시물에 대한 같은 초안의 재시도**(더블클릭, 네트워크 재전송, 워커 재개, 클라이언트 타임아웃 후 재요청)다. 유니크 위반은 오류가 아니라 "이미 처리된 요청"으로 응답하고(멱등 성공, `DUPLICATE_REQUEST`), 기존 행의 `posted_at`·`verified_at`을 다시 조회해 화면에 그대로 돌려준다.
 - 게시물 단위 중복(이미 답변이 달린 글)은 이 키가 아니라 게시 전 `reply_status` 재확인으로 막는다. 운영자가 답변 본문을 고쳐 다시 게시하면 `draft_hash`가 달라져 유니크 키는 통과하므로, 게시물 하나에 답글이 둘 생기지 않게 하는 판정은 `reply_status`(N/P/C) 검사 쪽이다.
+- 게시 요청은 `expectedVersion`(패널이 마지막으로 저장한 초안 버전) 또는 `expectedDraftHash`를 함께 보낸다. 본문을 고친 뒤 저장이 끝나기 전에 게시를 누르면 먼저 저장을 flush하고 최신 버전으로 요청하며, 서버가 저장된 초안과 다르면 `409 VERSION_CONFLICT`로 거부한다. 두 탭에서 같은 글을 편집한 경우 나중 저장을 반영한 탭의 게시만 통과한다.
+
+#### 수동 답글 경로 (AI 초안 없이)
+
+- 운영자가 직접 쓴 답글도 같은 `publisher`·같은 재조회·같은 중복 방지를 통과한다. 경로는 `POST /api/v1/cs-reply/manual` — `{ boardNo, articleNo, body, idempotencyKey, expectedVersion? }`.
+- 초안 생성·재생성을 호출하지 않으므로 **크레딧을 쓰지 않는다**. 생성 크레딧이 0이거나 Go 한도로 생성이 막힌 상태에서도 저장·게시·재조회가 동작한다(2.2 수용 기준).
+- 금지어·길이·개인정보 패턴 검사는 그대로 적용하되 운영자의 판단을 막지 않는 경고로 둔다. `draft_hash`는 최종 본문으로 계산해 AI 초안과 같은 `reply_log` 키를 쓴다(같은 글에 같은 본문을 두 번 게시하지 않음).
+- 게시 후 재조회·상태 확인·`reply_log` 기록은 AI 초안 경로와 동일하다.
 
 #### 수용 기준 (F2)
 
 - [ ] 미답변 문의 5건을 조회해 목록에 표시한다.
 - [ ] 초안 생성 후 운영자가 편집·게시하면 카페24에서 답변이 실제로 보인다(재조회 확인).
 - [ ] 게시 버튼을 두 번 눌러도 답글이 2개 생기지 않는다(`reply_log`도 1행).
+- [ ] 본문을 고친 저장이 끝나기 전에 게시할 수 없고, 다른 탭에서 먼저 저장해 버전이 바뀌면 게시가 `409 VERSION_CONFLICT`로 거부된다.
+- [ ] 생성 크레딧 0(또는 Go 일시정지) 상태에서도 직접 쓴 답글을 게시·재조회할 수 있고 `reply_log`에 1행이 남는다.
 - [ ] **다른 상점(`tenant_id`)의 동일 `board_no`·`article_no`·동일 답변(`draft_hash`)은 각각 정상 게시를 허용하되, 동일 상점·동일 게시물의 동일 게시 요청 재시도만 한 번으로 처리한다.** 테스트: 두 테넌트에 같은 `board_no`·`article_no`·`draft_hash`로 게시 요청을 보내 둘 다 성공(답글 각 1개, `reply_log` 각 1행)하고, 한 테넌트에서 같은 요청을 3회 재전송해 답글 1개·`reply_log` 1행인지 확인한다.
 - [ ] 게시 실패 시 게시물 원문이 변하지 않고, 실패 사유가 화면에 남는다.
 - [ ] 답글에 전화번호·계좌번호 패턴이 있으면 게시 전 경고한다.
@@ -222,8 +241,20 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 3. 코드 교환은 서버에서만. 브라우저·클라이언트에 `client_secret` 노출 금지.
 4. 토큰은 `expires_at - 10분`에 선제 갱신. 갱신은 테넌트 단위 분산 락으로 1회만 수행하고 결과를 공유.
 5. 갱신 응답의 새 Refresh Token을 반드시 저장(회전). 저장 실패 시 해당 테넌트를 "재인증 필요"로 전환.
-6. 앱 삭제·만료 Webhook 수신 시 토큰 폐기, 구독 중지, 예약 작업 취소.
+6. **앱 삭제 Webhook(90077)만 토큰을 즉시 폐기**한다. 구독 만료는 설치가 남아 있으므로 토큰을 유지한다(아래 상태별 권한표).
 7. 토큰·시크릿은 암호화 저장, 로그·에러 리포트에 원문 금지.
+
+#### 상태별 권한 — 구독 만료와 앱 삭제를 갈라 둔다
+
+| 상태 | 카페24 토큰·세션 | 허용 | 금지 |
+|---|---|---|---|
+| **구독 만료**(앱 설치 유지, 토큰 유효) | 토큰·세션 모두 유지 | 기존 이력·스냅샷 조회, **이미 생성된 초안의 게시**, **수동 답글**, 이미 반영된 배치의 카페24 **롤백**, CSV 내보내기 | 신규 AI 생성·상품 재생성 |
+| **구독 만료 + 토큰 만료** | 세션 유지, 토큰 갱신 실패 | 위와 같되 카페24 쓰기 전 재인증 안내 | 신규 AI 생성. 재인증 전 카페24 쓰기 |
+| **앱 삭제**(Webhook 90077, 토큰 즉시 폐기) | 토큰·세션 모두 폐기 | `/uninstalled`에서 30일간 **내부 이력 조회·CSV 내보내기**만 | 모든 카페24 쓰기, **원격 롤백** |
+
+- 앱 삭제 뒤에는 카페24 토큰이 없어진다. 그러므로 **카페24 값 복원(원격 롤백)을 약속하지 않는다.** 화면 문구는 "되돌리기는 앱이 설치된 상태에서만 할 수 있습니다. 이미 반영된 값은 카페24 관리자에서 직접 고쳐 주세요."로 쓴다(3.5·4.5).
+- 구독 만료는 설치가 유지되는 동안 토큰으로 조회·게시·롤백을 계속한다. 30일 유예(OD-10)가 지나면 신규 생성뿐 아니라 게시·롤백도 잠그고, 다시 구독하면 이력을 연속으로 이어 쓴다.
+- 어느 상태에서도 신규 AI 생성만 막히고 이미 만든 초안의 게시·롤백은 막지 않는다(3.5·3.6).
 
 ### 3.2 최소 권한 (v1)
 
@@ -290,7 +321,20 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 | v2 | 29,000원 | 23,200원 | 위젯 3종 + v1 크레딧 확대 **[가설]** | 전략 논의 합의값 |
 
 - 크레딧 초과 시 자동 과금하지 않고 다음 달로 이월하거나 기능을 잠근다(추가 결제는 인앱구매 협의 후).
-- 70/90/100% 사용량 알림. 100%에서도 조회·롤백은 항상 가능하게 둔다.
+- 70/90/100% 사용량 알림. 100%에서도 조회·이미 만든 초안 게시·수동 답글·롤백은 항상 가능하게 둔다.
+
+**크레딧 차감은 3단계 원장으로만 한다 (이중 차감 방지)**
+
+| 단계 | 시점 | 기록 | 잔여 |
+|---|---|---|---|
+| `reserved`(예약) | 작업 항목이 큐에 들어갈 때 | `usage_ledger`에 `job_item_id`로 1행 | 잔여 = 한도 − (`committed` + `reserved`) |
+| `committed`(확정) | 유효 초안 1건이 저장될 때 | 같은 행의 상태 전이 | 예약이 확정으로 바뀌므로 불변 |
+| `released`(해제) | 실패·취소·유효 초안 없음 | 같은 행의 상태 전이 | 예약분 복구 |
+
+- 예약은 `UNIQUE (tenant_id, job_item_id)` + 조건부 삽입으로 원자적으로 잡는다. 잔여 1건을 두 탭이 동시에 쓰면 한 요청만 예약되고 다른 요청은 `409 CREDIT_INSUFFICIENT`로 실패한다(화면에 "다른 탭에서 잔여 1건을 먼저 사용했습니다"로 보인다).
+- 응답이 유실돼 같은 `job_item_id`로 재요청이 와도 새 행을 만들지 않고 기존 행의 상태를 돌려준다. **유효 초안 1건에 2번 차감되지 않는다.** 초안이 실제로 저장되지 못한 경우에만 `released`로 푼다.
+- 공급자 비용(`llm_calls`)과 크레딧 원장(`usage_ledger`)은 별도로 대조한다. 크레딧은 건수, 원가는 USD·원 단위다.
+- 샘플·무료 재생성도 같은 원장을 쓰되 `units=0`으로 기록해 잔여를 차감하지 않는다(감사용 행만 남긴다).
 
 ### 3.6 LLM 원가 가드레일
 
@@ -299,8 +343,8 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 | 호출 단위 기록 | `llm_calls`: 테넌트, 기능, 모델, 입력·출력 토큰, `allowance_usd`(Go가 월 한도에 계상한 USD), `billing_source`, `cost_krw`, `session_id`, 요청 ID |
 | 상점당 월 원가 상한 | 3,000원 **[가설]**. 배분 원가(아래 식)가 초과하면 경고 → 저가 모델로 자동 전환 |
 | 전역 일일 상한 | 배분 원가 합계 50,000원 **[가설]**. 초과 시 신규 생성만 중단(게시·롤백은 유지) |
-| 구독 한도 감시 (OpenCode Go) | `GET https://opencode.ai/inference/go/v1/usage`를 10분마다 폴링. `rolling`(5시간)·`weekly`·`monthly` 중 하나라도 80% 경고, 95% 신규 작업 접수 중단, `status=rate-limited`면 워커 일시정지 + 운영자 알림 **[가설: 임계값]** |
-| 한도 초과 시 동작 | Extra Usage 토글은 서버가 켜지 않는다(운영자가 콘솔에서만 결정). 한도 소진 시 무료 모델로 대체하지 않고 `jobs`를 `deferred`로 두었다가 `resetsAt` 이후 재개 — 판매자에게 보이는 문안 품질을 모델별로 흔들지 않기 위해서다 |
+| 구독 한도 감시 (OpenCode Go) | `GET https://opencode.ai/inference/go/v1/usage`를 10분마다 폴링. `rolling`(5시간)·`weekly`·`monthly` 중 하나라도 80% 경고, 95% 신규 작업 접수 중단, `status=rate-limited`면 워커 일시정지 + 운영자 알림 **[가설: 임계값]**. 재개 시각(`resetsAt`)에는 막힌 미터만이 아니라 **3개 미터를 모두 다시 조회**해 판정한다 — 10분 폴링만으로는 5분 안의 회복을 보장하지 않는다(4.8.3) |
+| 한도 초과 시 동작 | Extra Usage 토글은 서버가 켜지 않는다(운영자가 콘솔에서만 결정). 한도 소진 시 무료 모델로 대체하지 않고 `jobs`를 `deferred`로 두었다가 `resetsAt` 이후 재개 — 판매자에게 보이는 문안 품질을 모델별로 흔들지 않기 위해서다. **주간·월간 동시 소진을 포함한 어떤 한도 소진에서도 조회·승인된 게시·롤백은 정상 동작한다**(4.8.6) |
 | 프롬프트 | 상품 필드만 전달, 상세설명 텍스트 8,000자 상한, 시스템 프롬프트 캐싱 |
 | 모델 분리 | 초안 생성=저가 모델, 품질 점검·금지어 검수=필요 시 상위 모델 1회 |
 | 재생성 | 사용자 1회당 1회 무료, 이후 크레딧 차감 |
@@ -357,7 +401,7 @@ Railway  api.<도메인>  asia-southeast1 (Singapore)
 - Cloudflare Pages 기본 도메인(`*.pages.dev`)과 Railway 기본 도메인(`*.up.railway.app`)을 그대로 쓰는 구성은 **배포 구성으로 인정하지 않는다.** 두 기본 도메인은 eTLD+1이 서로 달라(Cross-Site) `SameSite=Lax` 세션 쿠키가 API 요청에 실리지 않고(최상위 탐색 GET 외에는 전송되지 않는다), 매직링크 로그인 직후 모든 API가 401이 된다.
 - 커스텀 도메인을 연결하기 **전에** 기본 주소로 임시 검증해야 할 때는 `*.pages.dev` 앱이 API를 직접 호출하지 않고 **Cloudflare Pages Functions의 `/api/*` Same-Origin 리버스 프록시**(대상: `https://api.<도메인>`, 연결 전이면 임시 Railway 주소)만 통한다. 브라우저 입장에서는 한 오리진이므로 SameSite·CORS 예외를 만들지 않고 host-only 쿠키(`Domain` 생략)로 세션이 유지된다. 이 임시 구성은 검증용이고, 배포 통과 판정(DEP-03·04)은 커스텀 도메인 구성에서 받는다.
 - `admin.`과 `api.`는 오리진이 다르므로 CORS는 그대로 필요하다. `Access-Control-Allow-Origin`은 `https://admin.<도메인>` 정확한 값(`*` 불가)으로 고정하고 `Access-Control-Allow-Credentials: true`를 보내며, 프론트 fetch는 `credentials: 'include'`로 호출한다. 로컬 개발 오리진만 추가 허용한다. SameSite 판정은 쿠키 `Domain` 속성이 아니라 출처와 대상의 eTLD+1로 계산되므로, `Domain=.<도메인>`은 서브도메인 간에 같은 세션 쿠키를 쓰겠다는 선언으로 두고 실제 동작 조건은 same-site + `credentials: 'include'`다. **[확인: SameSite·CORS 요구사항]**
-- Cloudflare Pages는 SPA 딥링크 폴백을 자동으로 하지 않는다. `_redirects`에 `/* /index.html 200`을 두고, 배포 후 새로고침으로 확인한다 **[검증]**.
+- Cloudflare Pages는 요청 경로에 맞는 정적 파일도, 사용자 `404.html`도 없으면 **루트 `index.html`로 폴백**하므로 SPA 딥링크가 별도 설정 없이 동작한다 **[확인: Cloudflare Pages "Serving Pages" 문서]**. 단 **빌드 출력 루트에 `404.html`을 두면 그 폴백이 꺼진다**(모든 미매칭 경로에 404가 서빙된다). 정적 자산의 404를 살리고 싶으면 `static/404.html`처럼 하위 디렉터리에 둔다. `_redirects`의 `/* /index.html 200`은 자동 폴백을 대신하는 장치가 아니라 명시적 안전장치로만 두고, 실제 동작은 배포 후 딥링크로 확인한다(DEP-05).
 
 ### 4.2 모노레포 구조 (pnpm workspace)
 
@@ -391,14 +435,15 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 |---|---|
 | **Auth & Tenant** | 카페24 OAuth 콜백, `mall_id` 기반 멀티테넌트 격리, 운영자 세션(4.5), 토큰 AES-256-GCM 암호화 저장, 만료 10분 전 선제 갱신(테넌트 단위 락) |
 | **Cafe24 Gateway** | Admin API 클라이언트(타임아웃·`X-Api-Call-Limit` 기록), 테넌트별 Leaky Bucket 큐(**초당 2회**, 429 지수 백오프 1s→2s→4s, 실패 시 `deferred`), Webhook 수신·`event_no` 멱등 처리 |
-| **AI Agent Core** | 프롬프트 조립, **Zod 구조화 출력** 검증, 금지어·HTML 허용 태그 검사, LLM 공급자 어댑터(4.8)로 **OpenCode Go** 호출, `llm_calls`에 토큰·`allowance_usd`·`billing_source` 기록, 상점별 크레딧 차감 |
+| **AI Agent Core** | 프롬프트 조립, **Zod 구조화 출력** 검증, 금지어·HTML 허용 태그 검사, LLM 공급자 어댑터(4.8)로 **OpenCode Go** 호출, `llm_calls`에 토큰·`allowance_usd`·`billing_source` 기록, 상점별 크레딧 **예약→확정/해제**(3.5) |
 | **도메인 모듈** | `seo`(F1: 스냅샷→draft→승인→publisher→재조회 대조→롤백), `cs-reply`(F2: 미답변 수집→초안→승인 게시→중복 방지). v2 확장 시 `widget` 모듈만 추가 |
-| **Job Queue** | Railway PostgreSQL `jobs` 테이블 + `FOR UPDATE SKIP LOCKED`. 워커 루프가 폴링해 처리하고, Redis·BullMQ는 v1에 도입하지 않는다 |
+| **Job Queue** | Railway PostgreSQL `jobs`·`job_items` 테이블 + `FOR UPDATE SKIP LOCKED`. 워커 루프가 폴링해 처리하고, Redis·BullMQ는 v1에 도입하지 않는다. 취소(`canceling`/`canceled`)와 고아 작업 회수 규칙은 4.4 |
 
 - 호출 방향: `route`(Zod 검증) → `service`(도메인 로직) → `repo`(테넌트 스코프) → `gateway`(외부 API). AI Core는 카페24 Gateway를 직접 부르지 않는다. 카페24로 나가는 쓰기는 승인된 페이로드만 다루는 `publisher`를 통해서만 큐에 들어간다.
-- 워커는 같은 컨테이너에서 루프로 돌리되 `SIGTERM`에서 현재 작업을 마치고 종료한다(Railway 재배포 시 중복 게시 방지). 대기 작업이 밀리면 워커만 별도 Railway 서비스로 분리한다 **[가설]**.
+- 워커는 같은 컨테이너에서 루프로 돌리되 `SIGTERM`에서 새 항목을 집지 않고 현재 항목을 마치거나 `job_items`에 `running`으로 남긴 뒤 종료한다(Railway 재배포 시 중복 게시 방지). 강제 종료로 남은 고아 작업은 4.4의 회수 규칙이 되살린다. 대기 작업이 밀리면 워커만 별도 Railway 서비스로 분리한다 **[가설]**.
 - 동시성: 테넌트 단위 락은 `pg_advisory_lock`, 작업 단위 중복은 `jobs`의 유니크 키(`tenant_id`, `kind`, `dedupe_key`)로 막는다.
 - LLM 호출은 `LlmProvider` 인터페이스(4.8.4)만 통한다. 도메인 모듈과 프롬프트 코드는 OpenAI SDK를 직접 import하지 않으므로, 공급자를 종량제로 바꾸는 일은 환경변수 교체와 재배포로 끝난다.
+- **재시도는 한 계층에서만 한다.** OpenAI Node SDK 클라이언트는 `new OpenAI({ maxRetries: 0 })`로 만들고, 업무 재시도는 `jobs`·`job_items` 단위에서만 한다(재시도 시 같은 `sessionId`·같은 `job_item_id` 재사용). SDK 기본 재시도와 업무 재시도가 겹치면 같은 요청이 두 번 나가 크레딧과 공급자 비용이 두 번 잡힌다.
 
 ### 4.4 데이터 계층 (최소 테이블 · 테넌트 격리)
 
@@ -409,15 +454,16 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 | `oauth_tokens` | tenant_id, access_enc, refresh_enc, expires_at, refresh_expires_at, version | 암호화 저장, 회전 시 version 증가 |
 | `operators` | id, tenant_id, email, status, last_login_at | 이메일 유니크, 테넌트당 1명으로 시작 |
 | `product_snapshots` | tenant_id, product_no, raw_before(jsonb), hash, taken_at | 반영 전 1건 필수 |
-| `drafts` | tenant_id, target_type, target_id, payload(jsonb), status | status: draft/approved/published/discarded |
-| `publish_log` | tenant_id, draft_id, before_hash, after_hash, result, attempted_at | 재조회 결과 포함 |
+| `drafts` | tenant_id, target_type, target_id, payload(jsonb), version, status | status: draft/approved/published/discarded. 필드 저장마다 version+1, 승인은 `expectedVersion` 일치 필수 |
+| `publish_log` | tenant_id, batch_id, draft_id, target_type, target_id, field, before_value, before_hash, after_value, after_hash, result, attempted_at, verified_at | 배치·상품·필드 단위 1행. result: pending/success/failed/unknown. 롤백은 현재 값이 `after_value`와 같은 필드만 복원 |
 | `board_items` | tenant_id, board_no, article_no, product_no, reply_status, fetched_at | (tenant, board_no, article_no) 유니크 |
 | `board_snapshots` | tenant_id, board_no, article_no, raw_before(jsonb), hash, taken_at | 답글 게시 전 1건 필수 |
 | `reply_log` | tenant_id, board_no, article_no, draft_hash, posted_at, verified_at | (tenant_id, board_no, article_no, draft_hash) 유니크 |
-| `usage_ledger` | tenant_id, period, metric, units, cost_krw | (tenant, period, metric, source_id) 유니크 |
+| `usage_ledger` | tenant_id, period, metric, units, state, job_item_id, cost_krw, created_at, settled_at | (tenant_id, job_item_id) 유니크. state: reserved/committed/released. 잔여 = 한도 − (committed + reserved) |
 | `llm_calls` | tenant_id, feature, model, input_tokens, output_tokens, allowance_usd, billing_source, cost_krw, session_id | 요청 ID 유니크 |
 | `llm_usage_snapshots` | provider, rolling(jsonb), weekly(jsonb), monthly(jsonb), taken_at | 공급자 단위 스냅샷(테넌트 무관), 10분 1건 |
-| `jobs` | id, tenant_id, kind, payload(jsonb), status, run_at, attempts, locked_at, last_error, dedupe_key | status: queued/running/done/failed/deferred |
+| `jobs` | id, tenant_id, kind, payload(jsonb), status, run_at, attempts, locked_at, heartbeat_at, cancel_requested_at, last_error, dedupe_key | status: queued/running/done/failed/deferred/canceling/canceled |
+| `job_items` | id, job_id, tenant_id, item_key, ord, status, attempts, result(jsonb), locked_at, updated_at | (job_id, item_key) 유니크. status: pending/running/done/failed/skipped. 항목별 진행·재시도 단위 |
 | `webhook_events` | event_no, mall_id, payload, received_at, processed_at | event_no 유니크 |
 
 테넌트 격리 규칙:
@@ -426,12 +472,39 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 2. **2차(후속)**: Postgres RLS를 켜고 `app.current_tenant` 세션 변수로 정책을 건다(`tenant_id = current_setting('app.current_tenant')::uuid`). 워커는 서비스 롤로 동작한다. v1 착수 시점에는 스키마만 잡아 두고, HAAR 실사용 이후 적용 시점을 정한다 **[가설] / OD-13**.
 3. 마이그레이션은 Prisma `migrate`로만 수행한다. 스냅샷 90일 보존은 파티셔닝 없이 `taken_at` 인덱스 + 정리 배치로 처리하고, DB 자체 백업 정책은 Railway 설정에서 별도로 확인한다 **[검증]**.
 
+### 4.4.1 작업 취소 · 고아 회수 · 복구
+
+**취소 경계**
+
+| 상태 | 의미 | 하는 일 |
+|---|---|---|
+| `cancel_requested_at` 기록 | 운영자가 [작업 취소]를 누름 | 남은 `pending` 항목을 `skipped`로 바꾸고 `jobs.status='canceling'` |
+| `canceling` | 취소 처리 중 | 이미 LLM·카페24로 나간 요청은 되돌리지 않고, 남은 `pending` 항목만 시작하지 않는다 |
+| `canceled` | 남은 `pending` 0 | `running` 항목이 끝나면 종료. 완료·실패·불명 항목은 결과대로 남긴다 |
+
+- 이미 외부 API로 보낸 요청은 **취소할 수 없다**. 취소는 "앞으로 보내지 않는다"는 뜻이고, 나간 요청의 결과는 재조회로 확정한다(`publish_log.result='unknown'` → 재대조).
+- 취소된 작업도 `job_items`의 완료 항목 기록을 유지해 이력·롤백 근거를 남긴다.
+
+**고아 작업 회수**
+
+1. 워커는 항목을 집을 때 `job_items.status='running'`·`locked_at=now()`를 쓰고 30초마다 `heartbeat_at`을 갱신한다 **[가설: 값]**.
+2. `heartbeat_at`이 5분 넘게 갱신되지 않은 `running` 항목은 고아로 보고 회수한다(워커 강제 종료·컨테이너 재배포) **[가설: 5분]**. 다만 **외부로 나간 흔적이 있는 항목은 자동 재전송하지 않고** `unknown`으로 남겨 재조회 후 판정한다(중복 게시·중복 과금 방지).
+3. 나가지 않은 항목은 `pending`으로 되돌리고 `attempts`를 늘려 재처리한다(최대 3회, 이후 `failed`) **[가설: 3회]**.
+4. 작업이 `canceling`이면 회수 후에도 `skipped`로 끝낸다.
+
+**복구(재시작·재로그인)**
+
+- `GET /api/v1/jobs?status=queued|running|deferred`로 진행 중·보류 작업과 `deferredUntil`, 보류 사유를 그대로 돌려준다. 화면은 새로고침·재로그인 뒤 트레이와 패널에 같은 작업을 다시 붙인다.
+- 항목별 진행 기록(`job_items`)이 있으므로 이미 `done`인 항목은 다시 실행하지 않고 **재차감도 하지 않는다**(`usage_ledger`의 `job_item_id` 멱등).
+
 ### 4.5 운영자 인증 · 세션
 
+- **로그인 없이 열려야 하는 경로를 따로 둔다.** `/install/return`(OAuth 복귀), `/login`(매직링크 요청), `/auth/verify`(매직링크 검증), `/uninstalled`(삭제 안내)와 대응 API `POST /api/v1/auth/magic-link`, `GET /api/v1/auth/verify`, `POST /api/v1/cafe24/callback`·`/api/v1/cafe24/webhook`(서명 검증)는 세션을 요구하지 않는다. 그 밖의 `/api/v1/*`는 전부 세션 필수다. 쿠키 없는 신규 브라우저에서 설치 → 이메일 입력 → 메일 링크 → 첫 로그인까지 끝나고, 앱 삭제 안내는 세션이 폐기된 뒤에도 열린다.
+- `/install/return`은 OAuth `state`를 담는 단기 세션만 쓰고 운영자 로그인 세션을 요구하지 않는다. 콜백에서 세션이 없어도 `state`는 쿠키·서명 토큰으로 1회 검증한다.
 - 운영자 계정은 카페24 앱 설치 직후 이메일 1개로 생성한다(테넌트당 운영자 1명, 다계정은 v2). 카페24 계정 비밀번호는 받지 않는다.
 - 로그인은 **이메일 매직링크**(1회용 토큰 15분) + 서버 세션 쿠키 **[가설]**. 쿠키 속성은 `Domain=.<도메인>; Path=/; HttpOnly; Secure; SameSite=Lax`로 고정한다(4.1의 커스텀 도메인 전제). 세션 유지의 조건은 `admin.<도메인>`·`api.<도메인>`이 같은 사이트인 것과 `credentials: 'include'`이며, `Domain=.<도메인>`은 서브도메인 간에 같은 세션 쿠키를 쓰겠다는 선언이다. 세션은 DB `sessions` 대신 서명된 쿠키 + `operators.last_login_at`으로 시작하고, 필요해지면 서버 세션 테이블을 추가한다.
 - 로그아웃·재인증·앱 삭제 Webhook 처리 시 세션 쿠키를 같은 속성(`Domain=.<도메인>; Path=/`)으로 만료(`Max-Age=0`)시킨다. 속성이 다르면 브라우저에 이전 쿠키가 남는다.
-- 앱 삭제·만료 Webhook 수신 시 해당 테넌트의 세션·토큰을 폐기하고 예약 작업을 취소한다(3.1의 6번과 같은 동작).
+- **앱 삭제 Webhook(90077)** 수신 시 해당 테넌트의 세션·토큰을 폐기하고 예약 작업을 취소한다(3.1-6). **구독 만료는 세션·토큰을 폐기하지 않는다** — 설치가 남아 있는 동안 이력 조회·이미 만든 초안의 게시·수동 답글·롤백을 계속 쓸 수 있어야 한다(3.1 상태별 권한표).
 
 ### 4.6 배포 · 환경변수 · 시크릿
 
@@ -441,11 +514,11 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 | `apps/api` (Railway) | `pnpm install --frozen-lockfile && pnpm --filter api build` | `node apps/api/dist/server.js` | `DATABASE_URL`, `CAFE24_CLIENT_ID`, `CAFE24_CLIENT_SECRET`, `TOKEN_ENC_KEY`(32바이트), `SESSION_SECRET`, `LLM_PROVIDER`(기본 `opencode-go`), `OPENCODE_GO_API_KEY`, `LLM_BASE_URL`·`LLM_API_KEY`(선택: 설정 시 우선), `LLM_MODEL_DRAFT`, `LLM_MODEL_REVIEW`, `APP_BASE_URL`, `WEB_ORIGIN`, `COOKIE_DOMAIN`(예: `.commerceone.kr`), `WORKER_ENABLED` |
 
 - **도메인 연결은 배포 전 단계다(필수).** Cloudflare Pages 커스텀 도메인 `admin.<도메인>`, Railway 커스텀 도메인 `api.<도메인>`을 붙이고 `WEB_ORIGIN=https://admin.<도메인>`, `APP_BASE_URL=https://api.<도메인>`, `COOKIE_DOMAIN=.<도메인>` 세 값을 함께 설정한다. 같은 eTLD+1의 서브도메인이 아니면 `SameSite=Lax` 세션 쿠키가 API 요청에 실리지 않아 로그인이 유지되지 않는다(4.1).
-- 기동 시 `WEB_ORIGIN`과 `COOKIE_DOMAIN`의 eTLD+1이 일치하는지 검증하고, 불일치면 기동을 실패시킨다 **[가설: 구현 방식]**(모델 ID 검증과 같은 fail-fast). 조용한 폴백을 두지 않는다.
+- 기동 시 `WEB_ORIGIN`과 `COOKIE_DOMAIN`의 eTLD+1이 일치하는지 검증하고, 불일치면 기동을 실패시킨다 **[가설: 구현 방식]**. 이 값은 모든 요청의 인증을 깨뜨리므로 기능 단위 격리로 완화하지 않는다(AI 기능만 막는 아래 규칙과 구분한다). 조용한 폴백을 두지 않는다.
 - 커스텀 도메인 연결 전 임시 검증은 4.1의 Pages Functions `/api/*` Same-Origin 프록시로만 한다. 이때는 `WEB_ORIGIN`이 `https://<pages-project>.pages.dev`이고 세션 쿠키는 host-only(`Domain` 생략)로 발급하며, `COOKIE_DOMAIN`을 비워 둔다.
 - 배포 순서: `prisma migrate deploy` → `api` → `web`. 마이그레이션이 실패하면 web은 이전 빌드 그대로 둔다.
 - LLM 기본값은 `LLM_PROVIDER=opencode-go` + `OPENCODE_GO_API_KEY`다. `LLM_BASE_URL`과 `LLM_API_KEY`를 **둘 다** 설정하면 그 값이 우선하고, 공식 종량제(`https://opencode.ai/inference`)로 전환할 때는 이 두 값과 모델 변수만 교체한다(4.8.4).
-- 모델 ID(`LLM_MODEL_DRAFT`·`LLM_MODEL_REVIEW`)는 배포 시 고정하되, 기동할 때 `GET /v1/models`로 존재 여부를 검증하고 없으면 기동을 실패시킨다. 조용한 폴백을 두지 않는다(문안 품질이 모델별로 흔들리는 것을 막는다).
+- 모델 ID(`LLM_MODEL_DRAFT`·`LLM_MODEL_REVIEW`)는 배포 시 고정하고, 기동할 때 `GET /v1/models`와 자격 프로브로 확인한다. **검증 실패는 API 서버 기동 실패가 아니라 AI 기능만 `DEGRADED`/`AI_UNAVAILABLE`로 격리**한다(4.8.6). 모델이 목록에 없거나 공급자에 닿지 않아도 조회·승인된 게시·롤백·수동 답글은 그대로 동작하고, 신규 생성·검수만 막힌다. 조용한 모델 폴백은 두지 않는다(문안 품질이 모델별로 흔들리는 것을 막는다). 원인은 기동 로그와 화면 배너에 남긴다.
 - 시크릿은 Railway 변수·Pages 환경변수에만 두고 저장소에 커밋하지 않는다. `apps/web` 번들에는 `VITE_` 접두사 값만 들어가며, 카페24 client_secret·LLM 키는 절대 넣지 않는다.
 - 관측: 구조화 JSON 로그 + 요청 ID 전파, `llm_calls`·`publish_log`·`jobs`를 화면에서 집계. 별도 APM은 v1에 두지 않는다.
 
@@ -457,7 +530,7 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 | DEP-02 | 세션 쿠키 속성 | 매직링크 로그인 응답의 `Set-Cookie` 확인 | `Domain=.<도메인>`·`Path=/`·`HttpOnly`·`Secure`·`SameSite=Lax` |
 | DEP-03 | **로그인 후 새로고침** | **실제 배포 주소에서 매직링크 로그인 직후 새로고침(F5)·새 탭 열기** | **인증된 상품 목록(동기화한 테스트몰)이 정상 조회된다 — 401·재로그인 없음** |
 | DEP-04 | 교차 오리진 자격 증명 | 브라우저 개발자도구 Network | `/api/v1/*` 요청에 `Cookie` 헤더 존재, 응답 `Access-Control-Allow-Origin: https://admin.<도메인>` + `Access-Control-Allow-Credentials: true` |
-| DEP-05 | SPA 딥링크 | `/seo/history` 직접 열기·새로고침 | 200(404 아님), `_redirects` `/* /index.html 200` 동작 |
+| DEP-05 | SPA 딥링크 | `/seo/history` 직접 열기·새로고침 | 200(404 아님). 루트 `404.html`을 두지 않았으므로 Pages의 SPA 폴백(루트 `index.html`)이 동작한다 **[확인]** |
 
 - DEP-01·02는 D0에서 확인한다. DEP-03은 세션 발급(매직링크 로그인)과 상품 동기화가 둘 다 끝나야 성립하므로, D1에서는 새로고침 후 `GET /api/v1/me`가 200인지로 세션 유지만 확인하고 **상품 목록까지 포함한 최종 판정은 동기화가 끝난 D2에 받는다**(이후 배포마다 재확인). DEP-04도 D1. DEP-03이 실패하면 기본 주소(`*.pages.dev`·`*.up.railway.app`)로 돌아가지 않고 도메인 구성을 고친다.
 
@@ -492,14 +565,14 @@ v1의 LLM 호출은 **OpenCode Go** 구독을 기본 공급자로 둔다. 정지
 - 클라이언트: OpenAI Node.js 공식 SDK(`openai`)의 `baseURL`을 위 값으로 두고 쓴다. SDK가 `/chat/completions`를 붙이므로 `baseURL: "https://opencode.ai/inference/go/openai/v1"`로 설정한다.
 - 같은 Go 구독이 OpenAI Responses(`/openai/v1/responses`), Anthropic Messages(`/anthropic/v1/messages`), Gemini(`/google/v1beta/...`)도 제공하지만 **[확인]**, v1은 Chat Completions 한 경로만 쓴다. 모델을 바꿔도 요청 형식이 그대로이고 Zod 구조화 출력 검증을 한 곳에서 하기 위해서다.
 - 무료 티어 모델은 OpenCode 밖의 클라이언트에서 HTTP `403`이다 **[확인]**. Go 키로도 무료 모델은 쓸 수 없으므로 서버 후보에서 제외한다.
-- Go 구독이 없는 키는 `403` + `EntitlementError`("OpenCode Go subscription required.")를 받는다 **[확인]**. 기동 시 프로브 1회로 이 응답을 확인하고, 403이면 설정 오류로 로그를 남기고 신규 생성을 막는다 **[가설: 구현 방식]**.
+- Go 구독이 없는 키는 `403` + `EntitlementError`("OpenCode Go subscription required.")를 받는다 **[확인]**. 기동 시 프로브 1회로 이 응답을 확인하고, 403이면 설정 오류로 로그를 남기고 **신규 생성·검수만 `AI_UNAVAILABLE`로 막는다**. 서버는 계속 기동하며 조회·승인된 게시·롤백·수동 답글은 정상 동작한다 **[가설: 구현 방식]**(4.6·4.8.6).
 
 #### 4.8.2 모델 선택
 
 - 모델 ID는 부팅 시 `GET /v1/models` 응답으로 검증한다. 응답은 OpenAI 목록 형식(`data[].id`)이고, Go 모델에는 `go.monthly_usage`(플랜별 월 한도 USD), `go.training`(요청 데이터 학습 여부), `go.zdr`(데이터 미보관 여부), `go.limited_regions`가 함께 온다 **[확인]**.
 - v1 기본값: 초안 생성은 월 한도가 크고 토큰 단가가 낮은 모델, 검수는 상위 모델 1회(3.6). 문서가 Chat Completions 예시로 드는 모델은 `kimi-k3`, `glm-5.3`, `minimax-m3` 등이다 **[확인: 예시이며 권장 순위가 아님]**. 실제 선택은 HAAR 상품 20건 품질 비교 후 확정한다 **[검증]**.
 - `go.training`이 `true`인 모델은 판매자 상품 데이터를 넣지 않는다. v1은 `training=false`, `zdr=true`인 모델만 허용한다 **[가설: 데이터 정책]**.
-- 모델 목록에서 빠진(디프리케이트) 모델을 참조하면 호출이 실패하므로, 부팅 검증 실패는 기동 실패로 처리한다(4.6).
+- 모델 목록에서 빠진(디프리케이트) 모델을 참조하면 호출이 실패하므로, 부팅 검증에서 없으면 그 모델을 쓰는 기능(생성·검수)만 `DEGRADED`로 격리한다. 존재하는 다른 모델로 조용히 대체하지 않고, 전체 API 기동도 막지 않는다(4.6·4.8.6).
 
 #### 4.8.3 사용량 · 한도 처리
 
@@ -517,6 +590,8 @@ v1의 LLM 호출은 **OpenCode Go** 구독을 기본 공급자로 둔다. 정지
 
 - `GET /v1/usage`는 Go·Go Plus에서 구독자 개인 키 또는 서비스 계정 키, Go Teams에서는 구성원 개인 키로 호출한다 **[확인]**. v1은 서비스 계정 키 1개를 쓴다 **[가설]**.
 - 한도 소진 시 무료 모델로 대체하지 않는다. 판매자에게 보이는 문안 품질이 모델별로 흔들리지 않게 하려는 것이고, 재개는 `resetsAt` 기준이다.
+- **어떤 한도 소진에서도 조회·승인된 게시·롤백·수동 답글은 계속 동작한다.** 막히는 것은 신규 AI 생성·검수뿐이다(3.6·4.8.6). 주간·월간 한도가 동시에 소진된 경우에도 같다.
+- 재개 판정은 3개 미터를 모두 다시 읽는다. `rolling`만 회복되고 `weekly`·`monthly`가 `rate-limited`면 계속 중단 상태이고, 반대도 같다. **10분 폴링만으로는 5분 안의 회복을 보장하지 않으므로** `resetsAt` 경과 시점에 즉시 1회 재조회하는 타이머를 두고, 화면의 "5분 안에 정상 배지 복귀"는 이 즉시 재조회로 만족시킨다.
 - Extra Usage(한도 초과분을 Console 크레딧에서 종량 과금) 토글은 **서버가 켜지 않는다**. 운영자가 콘솔에서만 결정한다 **[확인: 콘솔 설정 항목]**.
 - 응답 메타데이터를 `llm_calls`에 그대로 저장한다 **[확인: 필드]**:
 
@@ -537,7 +612,7 @@ v1의 LLM 호출은 **OpenCode Go** 구독을 기본 공급자로 둔다. 정지
 apps/api/src/llm/
 ├─ provider.ts        # LlmProvider 인터페이스 + 에러 타입(Entitlement·RateLimited·Timeout·InvalidOutput)
 ├─ opencode-go.ts     # 기본 구현: baseURL https://opencode.ai/inference/go/openai/v1, x-opencode-session, 자체 UA
-├─ payg.ts            # 전환용: baseURL https://opencode.ai/inference, 같은 인터페이스
+├─ payg.ts            # 전환용: baseURL https://opencode.ai/inference, Go 전용 메타데이터 없는 응답도 처리
 └─ index.ts           # LLM_PROVIDER 선택, 부팅 시 모델·자격 검증
 
 interface LlmProvider {
@@ -554,11 +629,16 @@ interface LlmProvider {
              costUsd: number; requestId: string };
   }>;
   listModels(): Promise<ModelInfo[]>;
-  getUsage(): Promise<{ rolling: Meter; weekly: Meter; monthly: Meter }>;
+  getUsage(): Promise<{
+    rolling: Meter; weekly: Meter; monthly: Meter;
+  } | null>;                        // 종량제는 미터가 없어 null
 }
 ```
 
 - 도메인 모듈과 프롬프트 코드는 `openai` 패키지를 직접 import하지 않고 `LlmProvider`만 주입받는다. 공급자 교체는 `LLM_PROVIDER`·`LLM_BASE_URL`·`LLM_API_KEY`·모델 변수 변경과 재배포로 끝난다(4.6).
+- **종량제 어댑터(`payg.ts`)는 Go 전용 필드가 없는 일반 OpenAI 호환 응답도 정상 처리해야 한다.** `usage.opencode`가 없으면 `allowanceUsd=0`·`billingSource='payg'`로 기록하고 `costUsd=usage.cost`를 그대로 원가로 쓴다(배분식 3.6을 적용하지 않는다). `usage.cost`도 없으면 0으로 두고 `llm_calls`에 "원가 미제공"을 남긴다.
+- `getUsage()`는 Go 전용이다. 종량제에서는 `null`을 돌려주고 화면(PRODUCT_PLAN §5-1)은 Go 미터 카드를 숨긴다. 3개 미터가 일부만 오는 경우 받은 것만 표시하고 **없는 미터를 0%로 그리지 않는다**.
+- `listModels()`는 `go.*` 필드가 없는 응답을 그대로 모델 목록으로 쓴다(필드는 선택).
 - `sessionId`는 기능 호출 단위(상품 1건 초안, 게시물 1건 답글)마다 새 UUID를 만들고, 재시도에서는 같은 값을 재사용한다. 이 값이 없으면 Go가 요청을 거부하므로 `complete()`의 필수 인자로 둔다.
 - 에러 처리: `Entitlement`(403)는 재시도 없이 해당 기능을 잠그고 운영자 알림, `RateLimited`는 4.8.3 규칙, `Timeout`은 1회 재시도 후 `jobs.failed`, `InvalidOutput`(Zod 실패)은 재생성 1회 후 실패 처리.
 
@@ -571,6 +651,21 @@ interface LlmProvider {
 - 정지원 님은 위 조항과 5시간·주간·월 한도 구조를 인지한 상태에서 OpenCode Go 연동을 결정했다. 이 문서는 그 결정을 그대로 구현하고, 조항 문구는 판단 없이 사실로 남긴다.
 - **[판단]** 조항의 "internal use / not on behalf of any third party" 문구와 "유사한 코딩 에이전트 트래픽" 전제는, 여러 판매자의 데이터를 한 키로 처리해 앱스토어에 판매하는 구조와 긴장 관계가 있다. 그래서 v1은 HAAR 자사몰 단일 테넌트 실사용으로만 검증하고, 외부 판매자(테스트몰 3~5곳)에게 열기 전에 공급자 서면 확인을 받거나 종량제(`https://opencode.ai/inference`)로 전환한다 — **OD-14**. 어댑터(4.8.4)는 이 전환을 환경변수 교체로 끝내기 위해 둔다.
 
+
+#### 4.8.6 AI 장애 격리 (DEGRADED·AI_UNAVAILABLE)
+
+AI 공급자 장애가 카페24 업무 전체를 막지 않게 **기능 단위로 격리**한다. 기동 시 `GET /v1/models`·자격 프로브가 실패해도 API 서버는 기동하고, 세션·조회·승인된 게시·롤백·수동 답글은 정상 동작한다.
+
+| 상황 | 서버·워커 | 막히는 것 | 계속되는 것 |
+|---|---|---|---|
+| 기동 시 모델 목록 조회 실패·모델 없음 | 기동 성공, `aiStatus=DEGRADED` | 신규 생성·검수 | 조회, 승인된 게시, 롤백, 수동 답글, 이력 조회 |
+| 자격 없음(403 Entitlement) | `aiStatus=AI_UNAVAILABLE` | 신규 생성·검수 | 위와 같음 |
+| 한도 소진(`rate-limited`, 주간·월간 동시 포함) | 워커 일시정지, `jobs` `deferred` | 신규 생성·검수 | 위와 같음 |
+| 공급자 타임아웃·5xx | 해당 항목만 실패 | 그 항목 재시도 | 위와 같음 |
+
+- 상태는 `GET /api/v1/me`와 `/api/v1/usage/llm`에 `aiStatus`(`ok`/`degraded`/`unavailable`/`rate-limited`)·`reason`·`resetsAt`으로 노출하고, 화면은 전역 배너에 원인과 재개 시각을 적는다.
+- 재개 시각에는 막힌 미터만이 아니라 `rolling`·`weekly`·`monthly`를 모두 재조회해 `ok`가 될 때 AI 기능을 다시 연다(4.8.3).
+- 카페24 Gateway·`publisher`·세션 인증 경로는 AI 상태를 참조하지 않는다. 이 격리를 수용 기준으로 검증한다(5장 D9).
 
 ---
 
@@ -598,7 +693,7 @@ interface LlmProvider {
 | D6 | 게시판·게시물 동기화, 미답변 목록, `board_no` 식별 | POI-08, 미답변 5건 표시 |
 | D7 | 답글 방식 실측 확정, 초안·편집·게시·중복 방지 | POI-09, F2 수용 기준 6개 통과 |
 | D8 | 사용량 원장·크레딧 화면·상한 알림 | 상품 1건·답글 1건 원가가 화면에 표시 |
-| D9 | QA(권한 철회, 429, 토큰 만료, 롤백), 앱 소개·스크린샷·약관·개인정보 처리방침 초안 | P0 시나리오 통과 |
+| D9 | QA(권한 철회, 429, 토큰 만료, 롤백, **AI 격리: 모델 삭제·공급자 무응답·3개 미터 동시 소진 상태에서 조회·승인된 게시·롤백 동작**, 작업 취소·고아 회수, 수동 답글·크레딧 0 게시, 버전 충돌 409), 앱 소개·스크린샷·약관·개인정보 처리방침 초안 | P0 시나리오 통과 |
 | D10 | 심사 제출 | 심사 요청 접수, 이후 코드 동결 **[검증: 심사 중 수정 불가]** |
 
 - 심사 평균 영업일 3~5일 **[2차 자료]** → 공개 판매는 3주차 초를 예상한다. 지연을 v1 일정에 포함하지 않는다.
@@ -645,6 +740,7 @@ interface LlmProvider {
 **인프라 제공사 공식 (4장)**
 - Railway 리전 목록·식별자(Southeast Asia Singapore `asia-southeast1-eqsg3a`): https://docs.railway.com/deployments/regions
 - Cloudflare Pages 한도(빌드·파일 수): https://developers.cloudflare.com/pages/platform/limits/
+- Cloudflare Pages 서빙·SPA 폴백(루트 `index.html` 폴백, 루트 `404.html`이 있으면 비활성): https://developers.cloudflare.com/pages/configuration/serving-pages/
 - Cloudflare Pages 요금(정적 자산 요청 무료·무제한): https://developers.cloudflare.com/pages/functions/pricing/
 - Cloudflare R2 요금(10 GB-month 무료, 전송료 0원): https://developers.cloudflare.com/r2/pricing/
 
@@ -666,3 +762,4 @@ interface LlmProvider {
 | 1.1 | 2026-11-29 | 4장을 권장 스택(Next.js/Vercel/Supabase)에서 확정 아키텍처로 교체: Cloudflare Pages + Railway(싱가포르) + pnpm 모노레포(`apps/web`·`apps/api`·`packages/shared`) + Fastify/TypeScript/Prisma, 모듈러 모놀리스 내부 레이어, `jobs` 테이블 기반 워커, 테넌트 격리 규칙, 운영자 인증·배포·시크릿 절 추가. POI·가격 가설·카페24 제약은 그대로 유지 |
 | 1.2 | 2026-11-29 | LLM 공급자를 OpenCode Go로 명시. 4.8 신설(`https://opencode.ai/inference/go` Base URL, `OPENCODE_GO_API_KEY`, Chat Completions 경로, `x-opencode-session` 필수, `/v1/models`·`/v1/usage`, 5시간 20%·주간 50%·월 한도와 `rate-limited` 처리, `opencode.allowance`·`billing_source` 기록, `LlmProvider` 어댑터와 종량제 전환 경로, 약관 문구 사실 기록). 3.6을 Go 정액 구독 기준 원가 배분식으로 개정, 4.3·4.4·4.6·5장 D4·6장 OD-14·7장 근거 갱신 |
 | 1.3 | 2026-11-29 | 교차 리뷰 결함 2건 수정. ① `reply_log` 유니크 키에서 누락된 테넌트·게시판 스코프를 보완해 `(tenant_id, board_no, article_no, draft_hash)`로 정정(2.2·4.4), 테넌트 교차 충돌 금지와 재시도 멱등 처리를 F2에 명시하고 수용 기준에 교차 테넌트 테스트 추가. ② 4.1의 세션 쿠키 문장을 `admin.<도메인>`·`api.<도메인>` 커스텀 도메인 + `Domain=.<도메인>; SameSite=Lax; HttpOnly; Secure` 배포 필수 전제로 확정(기본 `*.pages.dev`·`*.up.railway.app` 조합은 불인정, 임시 검증은 Pages Functions `/api/*` Same-Origin 프록시), 4.5 쿠키 속성·만료, 4.6 `COOKIE_DOMAIN`·기동 검증·배포 통과 기준 DEP-01~05, 5장 D0·D1·D2 완료 기준 반영 |
+| 1.4 | 2026-11-29 | 독립 리뷰 9건 반영. ① 4.5 비로그인 허용 경로(`/install/return`·`/login`·`/auth/verify`·`/uninstalled`와 대응 API) 명시 ② 2.0·2.1·2.2·4.4 `drafts.version`과 `expectedVersion` 승인, 409 `VERSION_CONFLICT` ③ 2.1·4.4 `publish_log` 필드 단위 `after_value`·부분 실패 재시도·`after_value` 일치 시만 복원(자동 복원 제거) ④ 3.1 상태별 권한표(구독 만료=토큰 유지·게시·롤백 허용, 앱 삭제=토큰 폐기·원격 롤백 불가) ⑤ 4.6·4.8.1·4.8.2·4.8.6 AI 장애 기능 격리(기동 fail-fast 완화, 3개 미터 재확인) ⑥ 3.5 크레딧 3단계 원장과 4.3 SDK `maxRetries: 0` ⑦ 4.4.1 작업 취소(`canceling`/`canceled`)·고아 회수·항목별 복구(`job_items`) ⑧ 2.2 수동 답글 `POST /api/v1/cs-reply/manual` ⑨ 4.8.4 종량제 어댑터 호환·4.1·DEP-05 Cloudflare Pages SPA 폴백 정정 |
