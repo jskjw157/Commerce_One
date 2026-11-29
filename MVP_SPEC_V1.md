@@ -1,8 +1,9 @@
 # Commerce One — MVP 스펙 v1 (Admin-Only AI 운영 매니저)
 
-> 문서 버전: **1.1 (구현 착수용)**  
+> 문서 버전: **1.2 (구현 착수용)**  
 > 작성일: **2026-11-29 (KST)**  
-> 최종 갱신: **2026-11-29 (KST)** — 4장을 확정 아키텍처(Cloudflare Pages + Railway 싱가포르 + pnpm 모노레포 + Node.js/Fastify/TypeScript + PostgreSQL)로 교체  
+> 최종 갱신: **2026-11-29 (KST)** — LLM 공급자를 **OpenCode Go**(`https://opencode.ai/inference/go`)로 명시. 엔드포인트·세션 헤더·모델 목록·사용량 API·구독 한도 가드레일을 3.6 · 4.3 · 4.6 · 4.8에 반영  
+> 이전 갱신: 2026-11-29 — 4장을 확정 아키텍처(Cloudflare Pages + Railway 싱가포르 + pnpm 모노레포 + Node.js/Fastify/TypeScript + PostgreSQL)로 교체  
 > 저장소: https://github.com/jskjw157/Commerce_One  
 > 상위 문서: [PRD.md](PRD.md) 10개 모듈 전체 제품 정의 · [REVIEW_PILOT.md](REVIEW_PILOT.md) 리뷰 파일럿  
 > 상태: **스펙 확정 / 카페24 개발자센터 앱 생성·실연동·심사 미완료**
@@ -11,11 +12,11 @@
 
 | 표기 | 의미 |
 |---|---|
-| **[확인]** | 카페24 공식 문서(개발자센터 FAQ·이용약관·API 문서) 또는 인프라 제공사(Railway·Cloudflare) 공식 문서에서 직접 확인한 사실 |
+| **[확인]** | 카페24 공식 문서(개발자센터 FAQ·이용약관·API 문서), 인프라 제공사(Railway·Cloudflare), 또는 LLM 공급사(OpenCode) 공식 문서에서 직접 확인한 사실 |
 | **[가설]** | 사업 판단으로 정한 값. 실측 전까지 확정으로 취급하지 않는다 |
 | **[검증]** | 구현 전 또는 심사 제출 전에 실측·문의로 확인해야 하는 항목 |
 
-API 스코프 문자열, 엔드포인트 필드명, 요금·정산 조건 중 공식 문서에서 확인하지 못한 것은 이 문서에 사실로 쓰지 않았다. 3.4의 POI 체크리스트가 그 목록이다. 인프라 선택(4장)의 호스팅·리전·무료 한도도 각 제공사 공식 문서에서 확인한 값만 **[확인]**으로 표기했다.
+API 스코프 문자열, 엔드포인트 필드명, 요금·정산 조건 중 공식 문서에서 확인하지 못한 것은 이 문서에 사실로 쓰지 않았다. 3.4의 POI 체크리스트가 그 목록이다. 인프라 선택(4장)의 호스팅·리전·무료 한도, LLM 연동(4.8)의 엔드포인트·사용량 필드·한도 구조도 각 제공사 공식 문서에서 확인한 값만 **[확인]**으로 표기했다.
 
 ---
 
@@ -289,14 +290,24 @@ POI에서 HAAR 테스트몰의 실제 Q&A 게시판·후기 게시판 각 1건�
 
 | 장치 | 값 |
 |---|---|
-| 호출 단위 기록 | `llm_calls`: 테넌트, 기능, 모델, 입력·출력 토큰, 원가(원), 요청 ID |
-| 상점당 월 원가 상한 | 3,000원 **[가설]**. 초과 시 경고 → 저가 모델로 자동 전환 |
-| 전역 일일 상한 | 전체 원가 50,000원 **[가설]**. 초과 시 신규 생성만 중단(게시·롤백은 유지) |
+| 호출 단위 기록 | `llm_calls`: 테넌트, 기능, 모델, 입력·출력 토큰, `allowance_usd`(Go가 월 한도에 계상한 USD), `billing_source`, `cost_krw`, `session_id`, 요청 ID |
+| 상점당 월 원가 상한 | 3,000원 **[가설]**. 배분 원가(아래 식)가 초과하면 경고 → 저가 모델로 자동 전환 |
+| 전역 일일 상한 | 배분 원가 합계 50,000원 **[가설]**. 초과 시 신규 생성만 중단(게시·롤백은 유지) |
+| 구독 한도 감시 (OpenCode Go) | `GET https://opencode.ai/inference/go/v1/usage`를 10분마다 폴링. `rolling`(5시간)·`weekly`·`monthly` 중 하나라도 80% 경고, 95% 신규 작업 접수 중단, `status=rate-limited`면 워커 일시정지 + 운영자 알림 **[가설: 임계값]** |
+| 한도 초과 시 동작 | Extra Usage 토글은 서버가 켜지 않는다(운영자가 콘솔에서만 결정). 한도 소진 시 무료 모델로 대체하지 않고 `jobs`를 `deferred`로 두었다가 `resetsAt` 이후 재개 — 판매자에게 보이는 문안 품질을 모델별로 흔들지 않기 위해서다 |
 | 프롬프트 | 상품 필드만 전달, 상세설명 텍스트 8,000자 상한, 시스템 프롬프트 캐싱 |
 | 모델 분리 | 초안 생성=저가 모델, 품질 점검·금지어 검수=필요 시 상위 모델 1회 |
 | 재생성 | 사용자 1회당 1회 무료, 이후 크레딧 차감 |
 
-- v1 출시 전 HAAR 상품 20건으로 실제 토큰·원가를 측정해 위 값을 교체한다.
+Go 구독에서의 원가 계산 (4.8):
+
+- Go는 **정액 구독**이라 한도 안의 호출은 응답의 `usage.cost`가 `0`이다. 실제로 소비한 것은 `usage.opencode.allowance`(이번 요청이 플랜 월 한도에 계상한 USD)이고, 이것이 원가 배분의 유일한 근거다. **[확인: OpenCode Inference API 문서]**
+- 상점별 배분 원가 **[가설: 이 문서의 계산식]**: `원가(원) = Σ(요청 allowance_usd) ÷ 모델 월 한도 USD × 플랜 월 요금(원)`
+  모델 월 한도는 `GET /v1/models`의 `go.monthly_usage`(플랜별)에서 읽는다 **[확인: 필드 존재]**. 공식 문서의 예시("월 한도 $15 모델에 $1.50 사용 = 월 한도의 10%")와 같은 비율 계산이다.
+- 플랜 요금: Go **$10/월**, Go Plus **$40/월**, Go Teams **$20/인·월(최소 2인)** **[확인]**. v1은 Go 1좌석으로 시작한다 **[가설]**.
+- 한도를 넘겨 Extra Usage가 켜져 있으면 `billing_source`가 `balance`로 바뀌고 `cost`가 실제 과금액이 된다 **[확인]**. 그 요청은 배분식 대신 `cost`를 그대로 원가에 더한다.
+- 한도 초과 요청의 HTTP 상태 코드는 공식 문서에 명시가 없다. `/v1/usage`의 `rate-limited`를 1차 신호로 쓰고 코드는 실측으로 확정한다 **[검증]**.
+- v1 출시 전 HAAR 상품 20건으로 실제 `allowance_usd`·토큰을 측정해 위 값을 교체하고, 3,000원 상한에 여유가 있는지 위 식으로 판정한다.
 
 ---
 
@@ -331,7 +342,7 @@ Cloudflare Pages  (apps/web · 정적 SPA, VITE_API_BASE_URL만 노출)
    ▼
 Railway  asia-southeast1 (Singapore)
  ├─ api (Fastify)   ──► 카페24 Admin API   (mall_id별 토큰)
- ├─ worker 루프      ──► LLM API           (jobs 테이블 폴링)
+ ├─ worker 루프      ──► LLM API (OpenCode Go)  (jobs 폴링 + /v1/usage 감시)
  └─ PostgreSQL      ── jobs · 스냅샷 · 사용량 원장 · OAuth 토큰
         └─(v2) Cloudflare R2 : 포토리뷰 이미지
 ```
@@ -371,13 +382,14 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 |---|---|
 | **Auth & Tenant** | 카페24 OAuth 콜백, `mall_id` 기반 멀티테넌트 격리, 운영자 세션(4.5), 토큰 AES-256-GCM 암호화 저장, 만료 10분 전 선제 갱신(테넌트 단위 락) |
 | **Cafe24 Gateway** | Admin API 클라이언트(타임아웃·`X-Api-Call-Limit` 기록), 테넌트별 Leaky Bucket 큐(**초당 2회**, 429 지수 백오프 1s→2s→4s, 실패 시 `deferred`), Webhook 수신·`event_no` 멱등 처리 |
-| **AI Agent Core** | 프롬프트 조립, **Zod 구조화 출력** 검증, 금지어·HTML 허용 태그 검사, `llm_calls`에 토큰·원가 기록, 상점별 크레딧 차감 |
+| **AI Agent Core** | 프롬프트 조립, **Zod 구조화 출력** 검증, 금지어·HTML 허용 태그 검사, LLM 공급자 어댑터(4.8)로 **OpenCode Go** 호출, `llm_calls`에 토큰·`allowance_usd`·`billing_source` 기록, 상점별 크레딧 차감 |
 | **도메인 모듈** | `seo`(F1: 스냅샷→draft→승인→publisher→재조회 대조→롤백), `cs-reply`(F2: 미답변 수집→초안→승인 게시→중복 방지). v2 확장 시 `widget` 모듈만 추가 |
 | **Job Queue** | Railway PostgreSQL `jobs` 테이블 + `FOR UPDATE SKIP LOCKED`. 워커 루프가 폴링해 처리하고, Redis·BullMQ는 v1에 도입하지 않는다 |
 
 - 호출 방향: `route`(Zod 검증) → `service`(도메인 로직) → `repo`(테넌트 스코프) → `gateway`(외부 API). AI Core는 카페24 Gateway를 직접 부르지 않는다. 카페24로 나가는 쓰기는 승인된 페이로드만 다루는 `publisher`를 통해서만 큐에 들어간다.
 - 워커는 같은 컨테이너에서 루프로 돌리되 `SIGTERM`에서 현재 작업을 마치고 종료한다(Railway 재배포 시 중복 게시 방지). 대기 작업이 밀리면 워커만 별도 Railway 서비스로 분리한다 **[가설]**.
 - 동시성: 테넌트 단위 락은 `pg_advisory_lock`, 작업 단위 중복은 `jobs`의 유니크 키(`tenant_id`, `kind`, `dedupe_key`)로 막는다.
+- LLM 호출은 `LlmProvider` 인터페이스(4.8.4)만 통한다. 도메인 모듈과 프롬프트 코드는 OpenAI SDK를 직접 import하지 않으므로, 공급자를 종량제로 바꾸는 일은 환경변수 교체와 재배포로 끝난다.
 
 ### 4.4 데이터 계층 (최소 테이블 · 테넌트 격리)
 
@@ -394,7 +406,8 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 | `board_snapshots` | tenant_id, board_no, article_no, raw_before(jsonb), hash, taken_at | 답글 게시 전 1건 필수 |
 | `reply_log` | tenant_id, board_no, article_no, draft_hash, posted_at, verified_at | (draft_hash, article_no) 유니크 |
 | `usage_ledger` | tenant_id, period, metric, units, cost_krw | (tenant, period, metric, source_id) 유니크 |
-| `llm_calls` | tenant_id, feature, model, input_tokens, output_tokens, cost_krw | 요청 ID 유니크 |
+| `llm_calls` | tenant_id, feature, model, input_tokens, output_tokens, allowance_usd, billing_source, cost_krw, session_id | 요청 ID 유니크 |
+| `llm_usage_snapshots` | provider, rolling(jsonb), weekly(jsonb), monthly(jsonb), taken_at | 공급자 단위 스냅샷(테넌트 무관), 10분 1건 |
 | `jobs` | id, tenant_id, kind, payload(jsonb), status, run_at, attempts, locked_at, last_error, dedupe_key | status: queued/running/done/failed/deferred |
 | `webhook_events` | event_no, mall_id, payload, received_at, processed_at | event_no 유니크 |
 
@@ -415,9 +428,11 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 | 대상 | 빌드 | 실행·출력 | 환경변수 |
 |---|---|---|---|
 | `apps/web` (Cloudflare Pages) | `pnpm --filter web build` | 출력 디렉터리 `apps/web/dist` | `VITE_API_BASE_URL` (공개 값만) |
-| `apps/api` (Railway) | `pnpm install --frozen-lockfile && pnpm --filter api build` | `node apps/api/dist/server.js` | `DATABASE_URL`, `CAFE24_CLIENT_ID`, `CAFE24_CLIENT_SECRET`, `TOKEN_ENC_KEY`(32바이트), `SESSION_SECRET`, `LLM_API_KEY`, `APP_BASE_URL`, `WEB_ORIGIN`, `WORKER_ENABLED` |
+| `apps/api` (Railway) | `pnpm install --frozen-lockfile && pnpm --filter api build` | `node apps/api/dist/server.js` | `DATABASE_URL`, `CAFE24_CLIENT_ID`, `CAFE24_CLIENT_SECRET`, `TOKEN_ENC_KEY`(32바이트), `SESSION_SECRET`, `LLM_PROVIDER`(기본 `opencode-go`), `OPENCODE_GO_API_KEY`, `LLM_BASE_URL`·`LLM_API_KEY`(선택: 설정 시 우선), `LLM_MODEL_DRAFT`, `LLM_MODEL_REVIEW`, `APP_BASE_URL`, `WEB_ORIGIN`, `WORKER_ENABLED` |
 
 - 배포 순서: `prisma migrate deploy` → `api` → `web`. 마이그레이션이 실패하면 web은 이전 빌드 그대로 둔다.
+- LLM 기본값은 `LLM_PROVIDER=opencode-go` + `OPENCODE_GO_API_KEY`다. `LLM_BASE_URL`과 `LLM_API_KEY`를 **둘 다** 설정하면 그 값이 우선하고, 공식 종량제(`https://opencode.ai/inference`)로 전환할 때는 이 두 값과 모델 변수만 교체한다(4.8.4).
+- 모델 ID(`LLM_MODEL_DRAFT`·`LLM_MODEL_REVIEW`)는 배포 시 고정하되, 기동할 때 `GET /v1/models`로 존재 여부를 검증하고 없으면 기동을 실패시킨다. 조용한 폴백을 두지 않는다(문안 품질이 모델별로 흔들리는 것을 막는다).
 - 시크릿은 Railway 변수·Pages 환경변수에만 두고 저장소에 커밋하지 않는다. `apps/web` 번들에는 `VITE_` 접두사 값만 들어가며, 카페24 client_secret·LLM 키는 절대 넣지 않는다.
 - 관측: 구조화 JSON 로그 + 요청 ID 전파, `llm_calls`·`publish_log`·`jobs`를 화면에서 집계. 별도 APM은 v1에 두지 않는다.
 
@@ -432,6 +447,104 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 | 관리 포인트 | Pages + Railway 2곳 | Vercel + Supabase 2곳 (동일) |
 
 v1에서 **도입하지 않는 것**: Redis·BullMQ, Docker 오케스트레이션(K8s), GraphQL, 마이크로서비스, Cloudflare Workers(프론트는 정적 SPA로 충분), 자동 배포 파이프라인 고도화.
+
+### 4.8 LLM 연동 명세 — OpenCode Go
+
+v1의 LLM 호출은 **OpenCode Go** 구독을 기본 공급자로 둔다. 정지원 님이 이용약관·한도 리스크를 인지한 상태에서 명시적으로 결정한 사항이며, 이 절은 그 결정을 구현 가능한 형태로 고정한다. 아래 값은 OpenCode 공식 문서에서 확인한 것이다.
+
+#### 4.8.1 엔드포인트 · 인증
+
+| 항목 | 값 | 근거 |
+|---|---|---|
+| Base URL (Go) | `https://opencode.ai/inference/go` | **[확인]** |
+| Chat Completions | `POST https://opencode.ai/inference/go/openai/v1/chat/completions` | **[확인]** |
+| 모델 목록 | `GET https://opencode.ai/inference/go/v1/models` | **[확인]** |
+| 사용량 | `GET https://opencode.ai/inference/go/v1/usage` | **[확인]** |
+| 인증 | `Authorization: Bearer {OpenCode API key}` (개인 API 키 또는 서비스 계정 키) | **[확인]** |
+| 세션 헤더 | `x-opencode-session: {대화별 고정 ID}` — **Go는 이 헤더를 요구**하며, 세션 ID를 보내지 않는 앱은 Go 모델을 쓸 수 없다 | **[확인]** |
+| User-Agent | SDK 기본값 대신 자체 UA(예: `commerce-one/1.0`) | **[확인: Go 문서의 클라이언트 요구사항]** |
+
+- 클라이언트: OpenAI Node.js 공식 SDK(`openai`)의 `baseURL`을 위 값으로 두고 쓴다. SDK가 `/chat/completions`를 붙이므로 `baseURL: "https://opencode.ai/inference/go/openai/v1"`로 설정한다.
+- 같은 Go 구독이 OpenAI Responses(`/openai/v1/responses`), Anthropic Messages(`/anthropic/v1/messages`), Gemini(`/google/v1beta/...`)도 제공하지만 **[확인]**, v1은 Chat Completions 한 경로만 쓴다. 모델을 바꿔도 요청 형식이 그대로이고 Zod 구조화 출력 검증을 한 곳에서 하기 위해서다.
+- 무료 티어 모델은 OpenCode 밖의 클라이언트에서 HTTP `403`이다 **[확인]**. Go 키로도 무료 모델은 쓸 수 없으므로 서버 후보에서 제외한다.
+- Go 구독이 없는 키는 `403` + `EntitlementError`("OpenCode Go subscription required.")를 받는다 **[확인]**. 기동 시 프로브 1회로 이 응답을 확인하고, 403이면 설정 오류로 로그를 남기고 신규 생성을 막는다 **[가설: 구현 방식]**.
+
+#### 4.8.2 모델 선택
+
+- 모델 ID는 부팅 시 `GET /v1/models` 응답으로 검증한다. 응답은 OpenAI 목록 형식(`data[].id`)이고, Go 모델에는 `go.monthly_usage`(플랜별 월 한도 USD), `go.training`(요청 데이터 학습 여부), `go.zdr`(데이터 미보관 여부), `go.limited_regions`가 함께 온다 **[확인]**.
+- v1 기본값: 초안 생성은 월 한도가 크고 토큰 단가가 낮은 모델, 검수는 상위 모델 1회(3.6). 문서가 Chat Completions 예시로 드는 모델은 `kimi-k3`, `glm-5.3`, `minimax-m3` 등이다 **[확인: 예시이며 권장 순위가 아님]**. 실제 선택은 HAAR 상품 20건 품질 비교 후 확정한다 **[검증]**.
+- `go.training`이 `true`인 모델은 판매자 상품 데이터를 넣지 않는다. v1은 `training=false`, `zdr=true`인 모델만 허용한다 **[가설: 데이터 정책]**.
+- 모델 목록에서 빠진(디프리케이트) 모델을 참조하면 호출이 실패하므로, 부팅 검증 실패는 기동 실패로 처리한다(4.6).
+
+#### 4.8.3 사용량 · 한도 처리
+
+- Go 한도 구조: **5시간 한도 = 월 한도의 20%**(첫 사용 시점부터 5시간), **주간 한도 = 월 한도의 50%**(월요일 00:00 UTC 리셋), 월 한도는 결제 주기 시작 시 리셋 **[확인]**. 모델을 바꿔도 같은 한도를 쓴다.
+- `GET /v1/usage` 응답은 `usage.rolling`·`usage.weekly`·`usage.monthly` 각각에 `status`(`ok` 또는 `rate-limited`), `percent`(0~100 정수), `resetsAt`(ISO 8601)을 준다 **[확인]**.
+- 서버 동작 **[가설: 임계값·주기]**:
+
+| 조건 | 동작 |
+|---|---|
+| 워커가 10분 주기로 폴링 | `llm_usage_snapshots`에 저장, 화면에 5시간·주간·월 사용률 표시 |
+| 어느 미터든 80% | 운영자 배너 + 경고 로그, 배치 크기 절반 |
+| 어느 미터든 95% | 신규 생성 접수 중단(조회·게시·롤백은 유지) |
+| `status=rate-limited` | 워커 일시정지, `jobs.run_at = resetsAt + 60초`, 운영자 알림 |
+| 호출이 한도 초과로 실패 | 즉시 `GET /v1/usage` 1회 조회 후 위 규칙 적용 |
+
+- `GET /v1/usage`는 Go·Go Plus에서 구독자 개인 키 또는 서비스 계정 키, Go Teams에서는 구성원 개인 키로 호출한다 **[확인]**. v1은 서비스 계정 키 1개를 쓴다 **[가설]**.
+- 한도 소진 시 무료 모델로 대체하지 않는다. 판매자에게 보이는 문안 품질이 모델별로 흔들리지 않게 하려는 것이고, 재개는 `resetsAt` 기준이다.
+- Extra Usage(한도 초과분을 Console 크레딧에서 종량 과금) 토글은 **서버가 켜지 않는다**. 운영자가 콘솔에서만 결정한다 **[확인: 콘솔 설정 항목]**.
+- 응답 메타데이터를 `llm_calls`에 그대로 저장한다 **[확인: 필드]**:
+
+| 필드 | 의미 |
+|---|---|
+| `usage.opencode.allowance` | 이번 요청이 플랜 월 한도에 계상한 USD (Go 전용) |
+| `usage.opencode.billing_source` | `free`·`balance`·`go`·`go-plus`·`byok` |
+| `usage.opencode.list_cost` | 모델 정가 기준 USD(피크·장문맥 가산 포함) |
+| `usage.opencode.tokens` | `input`(캐시 제외)·`output`(추론 포함)·`cache_read`·`cache_write_5m` 등 청구 토큰 |
+| `usage.cost` | 실제 과금 USD. Go 한도 안과 무료 모델에서는 `0` |
+
+- 스트리밍을 쓸 때는 `stream_options.include_usage`로 마지막 청크의 usage를 받아 기록한다. 받지 않으면 원가가 비어 버린다 **[확인]**.
+- 한도 소진 시의 HTTP 상태 코드는 문서에 명시가 없다(명시된 것은 `401` 무효 키, `403` 자격 없음). 429를 가정한 백오프를 두되, 1차 신호는 `/v1/usage`의 `rate-limited`로 삼는다 **[검증]**.
+
+#### 4.8.4 어댑터 인터페이스
+
+```
+apps/api/src/llm/
+├─ provider.ts        # LlmProvider 인터페이스 + 에러 타입(Entitlement·RateLimited·Timeout·InvalidOutput)
+├─ opencode-go.ts     # 기본 구현: baseURL https://opencode.ai/inference/go/openai/v1, x-opencode-session, 자체 UA
+├─ payg.ts            # 전환용: baseURL https://opencode.ai/inference, 같은 인터페이스
+└─ index.ts           # LLM_PROVIDER 선택, 부팅 시 모델·자격 검증
+
+interface LlmProvider {
+  complete(req: {
+    model: string;                    // LLM_MODEL_DRAFT | LLM_MODEL_REVIEW
+    messages: ChatMessage[];
+    responseSchema?: ZodTypeAny;      // Zod → JSON Schema 변환 후 전달
+    sessionId: string;                // 대화 단위 고정: x-opencode-session
+    timeoutMs: number;
+  }): Promise<{
+    json: unknown;
+    usage: { inputTokens: number; outputTokens: number;
+             allowanceUsd: number; billingSource: string;
+             costUsd: number; requestId: string };
+  }>;
+  listModels(): Promise<ModelInfo[]>;
+  getUsage(): Promise<{ rolling: Meter; weekly: Meter; monthly: Meter }>;
+}
+```
+
+- 도메인 모듈과 프롬프트 코드는 `openai` 패키지를 직접 import하지 않고 `LlmProvider`만 주입받는다. 공급자 교체는 `LLM_PROVIDER`·`LLM_BASE_URL`·`LLM_API_KEY`·모델 변수 변경과 재배포로 끝난다(4.6).
+- `sessionId`는 기능 호출 단위(상품 1건 초안, 게시물 1건 답글)마다 새 UUID를 만들고, 재시도에서는 같은 값을 재사용한다. 이 값이 없으면 Go가 요청을 거부하므로 `complete()`의 필수 인자로 둔다.
+- 에러 처리: `Entitlement`(403)는 재시도 없이 해당 기능을 잠그고 운영자 알림, `RateLimited`는 4.8.3 규칙, `Timeout`은 1회 재시도 후 `jobs.failed`, `InvalidOutput`(Zod 실패)은 재생성 1회 후 실패 처리.
+
+#### 4.8.5 약관 · 사용 범위 사실 기록
+
+- OpenCode 이용약관(2026-11-25 발효)의 해당 문구 **[확인]**:
+  - 본문: "You will only use the Services for your own internal use, and not on behalf of or for the benefit of any third party"
+  - 제한 14항: "resells, sublicenses, or otherwise makes the Services, or any account, API key, credentials, or Credits, available to any third party, except as expressly approved by OpenCode in writing."
+- Go 사용 범위 안내 **[확인]**: "OpenCode Go is designed for OpenCode and other coding agents that produce similar types of requests. Traffic is monitored for abuse that degrades the experience for other users." 클라이언트는 자체 User-Agent와 세션 ID를 보내야 한다(4.8.1).
+- 정지원 님은 위 조항과 5시간·주간·월 한도 구조를 인지한 상태에서 OpenCode Go 연동을 결정했다. 이 문서는 그 결정을 그대로 구현하고, 조항 문구는 판단 없이 사실로 남긴다.
+- **[판단]** 조항의 "internal use / not on behalf of any third party" 문구와 "유사한 코딩 에이전트 트래픽" 전제는, 여러 판매자의 데이터를 한 키로 처리해 앱스토어에 판매하는 구조와 긴장 관계가 있다. 그래서 v1은 HAAR 자사몰 단일 테넌트 실사용으로만 검증하고, 외부 판매자(테스트몰 3~5곳)에게 열기 전에 공급자 서면 확인을 받거나 종량제(`https://opencode.ai/inference`)로 전환한다 — **OD-14**. 어댑터(4.8.4)는 이 전환을 환경변수 교체로 끝내기 위해 둔다.
 
 
 ---
@@ -450,7 +563,7 @@ v1에서 **도입하지 않는 것**: Redis·BullMQ, Docker 오케스트레이�
 | D1 | 개발자센터 앱 생성, redirect_uri·scope 등록, 테스트몰 설치, OAuth 콜백·토큰 저장·선제 갱신 | POI-01~03, 토큰 만료 후 자동 갱신 확인 |
 | D2 | 상품·SEO·태그 조회 동기화, 스냅샷 저장, `publisher` 골격 | POI-04, 상품 3건 스냅샷 일치 |
 | D3 | 필드 매핑 확정(부분 갱신 실험), SEO 쓰기, 상세설명 HTML 반영 | POI-05~07, HAAR 상품 1건 실제 반영 |
-| D4 | LLM 초안 생성·자동 검증·diff 화면 | 상품 3건 초안 생성, 금지어·길이 검증 동작 |
+| D4 | OpenCode Go 연동(4.8: 엔드포인트·세션 헤더·모델 목록·`/v1/usage` 감시), LLM 초안 생성·자동 검증·diff 화면 | 상품 3건 초안 생성, 금지어·길이 검증 동작, 사용률이 화면에 표시 |
 | D5 | 승인·배치 반영·재조회 대조·롤백, 감사 로그 | F1 수용 기준 6개 통과, HAAR에서 실사용 시작 |
 
 ### Week 2 — F2, 과금, 심사
@@ -486,6 +599,7 @@ v1에서 **도입하지 않는 것**: Redis·BullMQ, Docker 오케스트레이�
 | OD-11 | 자사몰 전용(5몰 이하) 운영 시 심사 면제 여부 | 개발자센터 문의 | 개발 |
 | OD-12 | ORM 확정(Prisma 기본, Drizzle 대안) | Week 1 D2 스키마 착수 전 | 개발 |
 | OD-13 | Postgres RLS(2차 테넌트 격리) 적용 시점 | HAAR 실사용 2주 후 | 개발 |
+| OD-14 | OpenCode Go 사용 범위(약관 내부용·코딩 에이전트 트래픽 전제) 공급자 확인, 또는 종량제 전환 시점 | 외부 테스트몰 3~5곳 개방 전 | 대표 |
 
 ---
 
@@ -509,6 +623,13 @@ v1에서 **도입하지 않는 것**: Redis·BullMQ, Docker 오케스트레이�
 - Cloudflare Pages 요금(정적 자산 요청 무료·무제한): https://developers.cloudflare.com/pages/functions/pricing/
 - Cloudflare R2 요금(10 GB-month 무료, 전송료 0원): https://developers.cloudflare.com/r2/pricing/
 
+**LLM 공급사 공식 (OpenCode Go, 4.8)**
+- Go 개요·요금·사용 범위·한도·`x-opencode-session`·사용량 API: https://opencode.ai/docs/console/go/
+- 하네스 Base URL·API 경로·세션 헤더: https://opencode.ai/docs/console/harnesses/
+- Inference API·응답 메타데이터(`opencode.allowance`·`billing_source`·`list_cost`): https://opencode.ai/docs/console/api/inference/
+- 모델 목록 API(`go.monthly_usage`·`go.training`·`go.zdr`): https://opencode.ai/docs/console/api/models/
+- 이용약관(2026-11-25 발효, 내부용·제3자 제공 제한): https://opencode.ai/legal/terms-of-service
+
 **2차 자료(인용 시 재확인)**
 - 심사 기간 평균 영업일 3~5일, 심사 중 수정 불가, 정산 거래일+40일: https://aiscope.co.kr/blog/cafe24-appstore-fees
 
@@ -518,3 +639,4 @@ v1에서 **도입하지 않는 것**: Redis·BullMQ, Docker 오케스트레이�
 |---|---|---|
 | 1.0 | 2026-11-29 | v1 Admin-Only 2기능 스펙, OAuth·POI·과금·원가 가드레일, 2주 마일스톤 최초 작성. PRD·REVIEW_PILOT은 변경하지 않음 |
 | 1.1 | 2026-11-29 | 4장을 권장 스택(Next.js/Vercel/Supabase)에서 확정 아키텍처로 교체: Cloudflare Pages + Railway(싱가포르) + pnpm 모노레포(`apps/web`·`apps/api`·`packages/shared`) + Fastify/TypeScript/Prisma, 모듈러 모놀리스 내부 레이어, `jobs` 테이블 기반 워커, 테넌트 격리 규칙, 운영자 인증·배포·시크릿 절 추가. POI·가격 가설·카페24 제약은 그대로 유지 |
+| 1.2 | 2026-11-29 | LLM 공급자를 OpenCode Go로 명시. 4.8 신설(`https://opencode.ai/inference/go` Base URL, `OPENCODE_GO_API_KEY`, Chat Completions 경로, `x-opencode-session` 필수, `/v1/models`·`/v1/usage`, 5시간 20%·주간 50%·월 한도와 `rate-limited` 처리, `opencode.allowance`·`billing_source` 기록, `LlmProvider` 어댑터와 종량제 전환 경로, 약관 문구 사실 기록). 3.6을 Go 정액 구독 기준 원가 배분식으로 개정, 4.3·4.4·4.6·5장 D4·6장 OD-14·7장 근거 갱신 |
