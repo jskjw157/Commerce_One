@@ -352,7 +352,7 @@ GET    /api/v1/dashboard/summary      → { unanswered, unoptimized, drafts, fai
 ### Journey 1. 앱 설치 → OAuth → 초기 동기화
 
 **목표:** 카페24 스토어에서 설치한 사람이 3분 안에 **[가설: 목표 시간]** 자기 상품이 보이는 대시보드에 도착한다.  
-**전제:** 개발자센터 앱 등록·redirect_uri 등록 완료(POI-01). scope 4개(`mall.read_product`, `mall.write_product`, `mall.read_community`, `mall.write_community`) 요청 (MVP_SPEC 3.2). `/install/return`·`/login`·`/auth/verify`·`/uninstalled`는 세션 없이 열리는 경로다(§3.1 라우트 가드). 배포는 **`admin.<도메인>`(Pages)·`api.<도메인>`(Railway) 커스텀 도메인 구성**이고, 세션 쿠키는 `Domain=.<도메인>; Path=/; HttpOnly; Secure; SameSite=Lax`로 발급된다(MVP_SPEC 4.1·4.5·4.6). `*.pages.dev`와 `*.up.railway.app` 기본 주소 조합은 cross-site라 `SameSite=Lax` 쿠키가 API 요청에 실리지 않으므로 쓰지 않는다.
+**전제:** 개발자센터 앱 등록과 redirect_uri 등록이 끝나 있어야 한다(POI-01). scope 4개(`mall.read_product`, `mall.write_product`, `mall.read_community`, `mall.write_community`)를 요청한다(MVP_SPEC 3.2). `/install/return`·`/login`·`/auth/verify`·`/uninstalled`는 세션 없이 열리는 경로다(§3.1 라우트 가드). 배포는 **`admin.<도메인>`(Pages)·`api.<도메인>`(Railway) 커스텀 도메인 구성**이고, 세션 쿠키는 `Domain=.<도메인>; Path=/; HttpOnly; Secure; SameSite=Lax`로 발급된다(MVP_SPEC 4.1·4.5·4.6). `*.pages.dev`와 `*.up.railway.app` 기본 주소 조합은 cross-site라 `SameSite=Lax` 쿠키가 API 요청에 실리지 않으므로 쓰지 않는다.
 
 | # | 화면 | 시스템 동작 | 사용자에게 보이는 것 | 실패 분기 |
 |---|---|---|---|---|

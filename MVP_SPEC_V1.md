@@ -475,7 +475,7 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 
 1. **1차(필수)**: 모든 쿼리는 `tenant_id` 조건을 자동 주입하는 테넌트 스코프 리포지토리를 통해서만 실행한다. 도메인 코드는 `AsyncSession`을 직접 받지 않고(세션 소유는 리포지토리·유닛오브워크), 서비스에서 `select()`를 직접 조립하지 않는다. 요청 컨텍스트의 테넌트는 세션에서 확정하고, 쿼리 파라미터로 받은 `mall_id`를 신뢰하지 않는다.
 2. **2차(후속)**: Postgres RLS를 켜고 `app.current_tenant` 세션 변수로 정책을 건다(`tenant_id = current_setting('app.current_tenant')::uuid`). 워커는 서비스 롤로 동작한다. v1 착수 시점에는 스키마만 잡아 두고, HAAR 실사용 이후 적용 시점을 정한다 **[가설] / OD-13**.
-3. 마이그레이션은 Alembic 리비전으로만 수행한다(`alembic revision --autogenerate` 결과를 검토해 커밋하고, 배포는 `alembic upgrade head`). 스냅샷 90일 보존은 파티셔닝 없이 `taken_at` 인덱스 + 정리 배치로 처리하고, DB 자체 백업 정책은 Railway 설정에서 별도로 확인한다 **[검증]**.
+3. 마이그레이션은 Alembic 리비전으로만 한다(`alembic revision --autogenerate` 결과를 검토해 커밋하고, 배포는 `alembic upgrade head`). 스냅샷 90일 보존은 파티셔닝 없이 `taken_at` 인덱스와 정리 배치로 처리하고, DB 자체 백업 정책은 Railway 설정에서 따로 확인한다 **[검증]**.
 
 ### 4.4.1 작업 취소 · 고아 회수 · 복구
 
@@ -523,7 +523,7 @@ v1은 서비스를 쪼개지 않는다. `apps/api` 한 프로세스 안에서 �
 - 커스텀 도메인 연결 전 임시 검증은 4.1의 Pages Functions `/api/*` Same-Origin 프록시로만 한다. 이때는 `WEB_ORIGIN`이 `https://<pages-project>.pages.dev`이고 세션 쿠키는 host-only(`Domain` 생략)로 발급하며, `COOKIE_DOMAIN`을 비워 둔다.
 - 배포 순서: `uv run alembic upgrade head` → `api` → `web`. 마이그레이션이 실패하면 web은 이전 빌드 그대로 둔다.
 - LLM 기본값은 `LLM_PROVIDER=opencode-go` + `OPENCODE_GO_API_KEY`다. `LLM_BASE_URL`과 `LLM_API_KEY`를 **둘 다** 설정하면 그 값이 우선하고, 공식 종량제(`https://opencode.ai/inference`)로 전환할 때는 이 두 값과 모델 변수만 교체한다(4.8.4).
-- 모델 ID(`LLM_MODEL_DRAFT`·`LLM_MODEL_REVIEW`)는 배포 시 고정하고, 기동할 때(`lifespan`이 띄우는 백그라운드 태스크) `GET /v1/models`와 자격 프로브로 확인한다. **검증 실패는 API 서버 기동 실패가 아니라 AI 기능만 `DEGRADED`/`AI_UNAVAILABLE`로 격리**한다(4.8.6). 모델이 목록에 없거나 공급자에 닿지 않아도 조회·승인된 게시·롤백·수동 답글은 그대로 동작하고, 신규 생성·검수만 막힌다. 조용한 모델 폴백은 두지 않는다(문안 품질이 모델별로 흔들리는 것을 막는다). 원인은 기동 로그와 화면 배너에 남긴다.
+- 모델 ID(`LLM_MODEL_DRAFT`·`LLM_MODEL_REVIEW`)는 배포할 때 고정하고, 기동하면서 `GET /v1/models`와 자격 프로브로 확인한다(`lifespan`이 띄우는 백그라운드 태스크). **검증 실패는 API 서버 기동 실패가 아니라 AI 기능만 `DEGRADED`/`AI_UNAVAILABLE`로 격리**한다(4.8.6). 모델이 목록에 없거나 공급자에 닿지 않아도 조회·승인된 게시·롤백·수동 답글은 그대로 동작하고, 신규 생성·검수만 막힌다. 조용한 모델 폴백은 두지 않는다(문안 품질이 모델별로 흔들리는 것을 막는다). 원인은 기동 로그와 화면 배너에 남긴다.
 - 시크릿은 Railway 변수·Pages 환경변수에만 두고 저장소에 커밋하지 않는다. `apps/web` 번들에는 `VITE_` 접두사 값만 들어가며, 카페24 client_secret·LLM 키는 절대 넣지 않는다.
 - 설정은 `pydantic-settings`(`BaseSettings`)로 환경변수에서 읽고, 기동 시 필수 값 누락·형 변환 실패를 기동 실패로 처리한다 **[가설: 구현 방식]**.
 - 관측은 구조화 JSON 로그(`structlog`)와 요청 ID 전파(`X-Request-ID` 미들웨어)로 하고, `llm_calls`·`publish_log`·`jobs`는 화면에서 집게한다. 별도 APM은 v1에 두지 않는다.
